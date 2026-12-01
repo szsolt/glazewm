@@ -8,7 +8,10 @@ use crate::{
       move_container_within_tree, replace_container,
       resize_tiling_container,
     },
-    workspace::{flatten_dwindle_leftovers, DwindleInsert},
+    workspace::{
+      flatten_dwindle_leftovers, reapply_assigned_columns, CenterChoice,
+      DwindleInsert,
+    },
   },
   models::{Container, InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
@@ -128,7 +131,17 @@ fn set_tiling(
   state
     .pending_sync
     .queue_containers_to_redraw(target_parent.tiling_children())
-    .queue_workspace_to_reorder(workspace);
+    .queue_workspace_to_reorder(workspace.clone());
+
+  // Mid-drag the drop handler re-applies the columns itself.
+  if window.active_drag().is_none() {
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Keep,
+      state,
+      config,
+    )?;
+  }
 
   Ok(tiling_window.into())
 }
@@ -213,6 +226,12 @@ fn set_non_tiling(
       // the window may be dropped back into it.
       if non_tiling_window.active_drag().is_none() {
         flatten_dwindle_leftovers(&workspace, config)?;
+        reapply_assigned_columns(
+          &workspace,
+          CenterChoice::Keep,
+          state,
+          config,
+        )?;
       }
 
       state
