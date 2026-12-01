@@ -205,10 +205,13 @@ pub trait NativeWindowWindowsExt {
   /// `WM_DPICHANGED`, so comparing it against the target monitor's DPI
   /// reveals whether the window still needs a scale correction.
   ///
+  /// Returns `None` for a window that isn't per-monitor DPI aware. Its DPI
+  /// never follows the monitor, so it can't be compared.
+  ///
   /// # Platform-specific
   ///
   /// This method is only available on Windows.
-  fn dpi(&self) -> crate::Result<u32>;
+  fn dpi(&self) -> crate::Result<Option<u32>>;
 
   /// Thin wrapper around [`SetWindowPos`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos).
   ///
@@ -370,7 +373,7 @@ impl NativeWindowWindowsExt for NativeWindow {
     self.inner.has_window_style_ex(style)
   }
 
-  fn dpi(&self) -> crate::Result<u32> {
+  fn dpi(&self) -> crate::Result<Option<u32>> {
     self.inner.dpi()
   }
 

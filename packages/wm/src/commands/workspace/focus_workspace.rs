@@ -1,9 +1,7 @@
 use anyhow::Context;
 use tracing::info;
 
-use super::{
-  activate_workspace, reapply_assigned_columns, workspace_center_window_id,
-};
+use super::{activate_workspace, reapply_assigned_columns, CenterChoice};
 use crate::{
   commands::{
     container::set_focused_descendant, workspace::deactivate_workspace,
@@ -73,8 +71,12 @@ pub fn focus_workspace(
     // config keeps layouts as they were left; window changes reapply them
     // anyway.
     if config.value.general.columns_behavior.reapply_on_focus {
-      let center = workspace_center_window_id(&target_workspace);
-      reapply_assigned_columns(&target_workspace, center, state, config)?;
+      reapply_assigned_columns(
+        &target_workspace,
+        CenterChoice::Keep,
+        state,
+        config,
+      )?;
     }
 
     // Display the workspace to switch focus to.

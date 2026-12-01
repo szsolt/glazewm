@@ -35,6 +35,9 @@ struct WorkspaceInner {
   tiling_direction: TilingDirection,
   /// Window in the `C` column of the workspace's columns layout, if any.
   center_window_id: Option<Uuid>,
+  /// Window most recently pushed out of the `C` column, which `center`
+  /// swaps back in when the center window is focused.
+  last_centered_out: Option<Uuid>,
   /// Layout picked at runtime with `assign-columns` or `assign-dwindle`.
   /// Wins over the workspace config until unassigned or the config
   /// reloads.
@@ -56,6 +59,7 @@ impl Workspace {
       gaps_config,
       tiling_direction,
       center_window_id: None,
+      last_centered_out: None,
       assigned_layout: None,
     };
 
@@ -85,6 +89,17 @@ impl Workspace {
   /// without a center.
   pub fn set_center_window_id(&self, id: Option<Uuid>) {
     self.0.borrow_mut().center_window_id = id;
+  }
+
+  /// Window most recently pushed out of the `C` column, whether by the
+  /// `center` command or by another window taking the center.
+  pub fn last_centered_out(&self) -> Option<Uuid> {
+    self.0.borrow().last_centered_out
+  }
+
+  /// Records the window just pushed out of the `C` column.
+  pub fn set_last_centered_out(&self, id: Option<Uuid>) {
+    self.0.borrow_mut().last_centered_out = id;
   }
 
   /// Layout picked at runtime, if any (see `assign_columns` and

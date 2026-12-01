@@ -48,7 +48,7 @@ general:
   # matching no rule keeps the normal tiling layout.
   #
   # Each column `spec` is a comma-separated, left-to-right list: a number
-  # is a fixed stack of that many windows, `*` shares the leftover windows
+  # is a fixed column of that many windows, `*` shares the leftover windows
   # evenly, and `C` is the wide center (the focused window; exactly one).
   # E.g. `*,C,*`, `C,*`, or `2,C,*`. Bounds are `min_aspect_ratio`
   # (inclusive) and `max_aspect_ratio` (exclusive); a `spec` of `default`
@@ -57,17 +57,22 @@ general:
   # the rest is split evenly across the other columns) and `bias` (which
   # side wins an uneven `*` split, 'left'/'right', default 'left').
   # default_columns:
-  #   # Ultrawide (~21:9 and wider): center flanked by two stacks.
+  #   # Ultrawide (~21:9 and wider): center flanked by two columns.
   #   - min_aspect_ratio: 2.1
   #     spec: '*,C,*'
   #     center: 0.5
   #     bias: 'left'
-  #   # Standard widescreen (~16:9): center with a single side stack.
+  #   # Standard widescreen (~16:9): center with a single side column.
   #   - min_aspect_ratio: 1.5
   #     spec: 'C,*'
   #     bias: 'right'
   #   # Anything narrower: normal tiling.
   #   - spec: default
+
+  # Layout of a workspace that no `columns` spec or `default_columns` rule
+  # covers: 'columns' tiles normally, 'dwindle' splits the focused window
+  # in half along its longer side for each new window.
+  default_layout: 'columns'
 
   # How column layouts react to windows and workspace switches.
   columns_behavior:
@@ -138,6 +143,17 @@ window_effects:
     transparency:
       enabled: false
       opacity: '0%'
+
+stacking:
+  # Style used by `stack-style` with no argument, and the first `--cycle`
+  # step: 'tabbed', 'stacked' or 'hidden'.
+  default_style: 'tabbed'
+
+  # Background of the titles that aren't active.
+  inactive_color: '#303030'
+
+  # Border of the focused window in a hidden-style stack.
+  hidden_border_color: '#ff8800'
 
 window_behavior:
   # New windows are created in this state whenever possible.

@@ -3,6 +3,7 @@ use std::{
   collections::HashMap,
 };
 
+use tokio::sync::mpsc;
 use tracing::warn;
 use windows::{
   core::{w, PCWSTR},
@@ -31,9 +32,8 @@ use windows::{
 };
 
 use crate::{
-  stack_bar::{emit_click, tab_bounds},
-  Color, Dispatcher, Rect, StackBarClick, StackBarContent, StackBarId,
-  StackBarLayout, WindowId,
+  stack_bar::tab_bounds, Color, Dispatcher, Rect, StackBarClick,
+  StackBarContent, StackBarId, StackBarLayout, WindowId,
 };
 
 /// Window class of every strip.
@@ -48,8 +48,24 @@ thread_local! {
   static CONTENTS: RefCell<HashMap<isize, StackBarContent>> =
     RefCell::new(HashMap::new());
 
+  /// Where clicks on the strips go: the last `StackBarListener` created
+  /// for this event loop.
+  static CLICK_TX: RefCell<Option<mpsc::UnboundedSender<StackBarClick>>> =
+    const { RefCell::new(None) };
+
   /// Whether `CLASS_NAME` has been registered on this thread.
   static IS_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sends clicks on the strips of the dispatcher's event loop to
+/// `event_tx`. Implements [`StackBarListener::new`].
+pub(crate) fn listen_for_stack_bar_clicks(
+  event_tx: mpsc::UnboundedSender<StackBarClick>,
+  dispatcher: &Dispatcher,
+) -> crate::Result<()> {
+  dispatcher.dispatch_sync(move || {
+    CLICK_TX.with(|click_tx| *click_tx.borrow_mut() = Some(event_tx));
+  })
 }
 
 /// Platform-specific implementation of [`StackBar`].
@@ -221,9 +237,16 @@ unsafe extern "system" fn window_proc(
       );
 
       if let Some(index) = clicked_index(hwnd, x, y) {
-        emit_click(StackBarClick {
+        let click = StackBarClick {
           bar_id: StackBarId(hwnd.0),
           index,
+        };
+
+        CLICK_TX.with(|click_tx| {
+          if let Some(click_tx) = click_tx.borrow().as_ref() {
+            // The listener is gone only while the WM shuts down.
+            let _ = click_tx.send(click);
+          }
         });
       }
 

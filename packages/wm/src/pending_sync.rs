@@ -128,6 +128,18 @@ impl PendingSync {
     self
   }
 
+  /// Whether the stacks' title strips may be out of date: a title
+  /// changed, or something that moves, restyles or refocuses a stack is
+  /// queued.
+  pub fn needs_stack_bars_update(&self) -> bool {
+    self.needs_stack_bars_update
+      || self.needs_focus_update
+      || self.needs_focused_effect_update
+      || self.needs_all_effects_update
+      || !self.containers_to_redraw.is_empty()
+      || !self.workspaces_to_reorder.is_empty()
+  }
+
   pub fn needs_focus_update(&self) -> bool {
     self.needs_focus_update
   }

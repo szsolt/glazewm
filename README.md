@@ -265,8 +265,8 @@ Columns turn a workspace into a **centered-focus layout**: the focused window si
 A column `spec` is a comma-separated, left-to-right list of columns. Each token is one column:
 
 - `C` — the wide **center** column, holding the focused window. Optional, but at most one: include a `C` for a centered-focus layout, or leave it out (e.g. `*,*`, `2,2`) for plain **equal-width columns** where no window is privileged and `center` is ignored.
-- a **number** (`1`, `2`, `3`, …) — a *fixed* stack holding exactly that many windows.
-- `*` — a *flexible* stack that shares out whatever windows the fixed columns don't take, split evenly across all `*` columns.
+- a **number** (`1`, `2`, `3`, …) — a *fixed* column holding exactly that many windows, tiled top to bottom.
+- `*` — a *flexible* column that shares out whatever windows the fixed columns don't take, split evenly across all `*` columns.
 
 Any column can take a `:<width>` suffix:
 
@@ -285,11 +285,11 @@ Columns fill left-to-right. Say you have six windows open (one focused, five oth
 | `C,*,*` | **center** \| flexible \| flexible | `C \| 3 \| 2` — center on the left, the other five split across two columns. |
 | `C,2,*` | **center** \| fixed 2 \| flexible | `C \| 2 \| 3` — center, then a fixed pair, then everything else. |
 
-If the fixed columns can't hold every window and there's no `*` to absorb the rest, the extra windows stack onto the last column so none are dropped.
+If the fixed columns can't hold every window and there's no `*` to absorb the rest, the extra windows go into the last column so none are dropped.
 
-**Column widths.** The center column is as wide as its `C:<width>`, or else `center` (a fraction of the workspace, `0.1`–`0.99`, default `0.6`). Columns with a `%` or `px` width take theirs next. The rest of the width is split among the other columns **by weight**, no matter how many windows each one stacks. If the set widths add up to more than the workspace, they shrink to fit, the weighted columns get nothing, and a warning is logged. With the default weights, `C,*,*` at `center: 0.6` gives a 60% center and two 20% columns. With weights, `*,C,1:2` gives a 60% center, a 13.3% stack on the left and a 26.7% window on the right — a second big window beside the one you work in. Without a `C`, the weights split the whole width: `*,1:3,1:3,*` gives two 37.5% windows in the middle with 12.5% stacks either side. Within a column, the stacked windows share its height evenly. A manual resize of the center column sticks across window changes until you change the layout or reload the config.
+**Column widths.** The center column is as wide as its `C:<width>`, or else `center` (a fraction of the workspace, `0.1`–`0.99`, default `0.6`). Columns with a `%` or `px` width take theirs next. The rest of the width is split among the other columns **by weight**, no matter how many windows each one holds. If the set widths add up to more than the workspace, they shrink to fit, the weighted columns get nothing, and a warning is logged. With the default weights, `C,*,*` at `center: 0.6` gives a 60% center and two 20% columns. With weights, `*,C,1:2` gives a 60% center, a 13.3% column on the left and a 26.7% window on the right — a second big window beside the one you work in. Without a `C`, the weights split the whole width: `*,1:3,1:3,*` gives two 37.5% windows in the middle with 12.5% columns either side. Within a column, the windows share its height evenly. A manual resize of the center column sticks across window changes until you change the layout or reload the config.
 
-**Per-workspace layout.** A workspace can pin its own layout via the `columns` property, reapplied automatically whenever the workspace is focused or its windows change:
+**Per-workspace layout.** A workspace can pin its own layout via the `columns` property, reapplied whenever its windows change (and on focus with `reapply_on_focus: true`):
 
 ```yaml
 workspaces:
@@ -310,11 +310,11 @@ workspaces:
 ```yaml
 general:
   default_columns:
-    # Ultrawide (~21:9 and wider): center flanked by two stacks.
+    # Ultrawide (~21:9 and wider): center flanked by two columns.
     - min_aspect_ratio: 2.1
       spec: "*,C,*"
       center: 0.5
-    # Standard widescreen (~16:9): center with a single side stack.
+    # Standard widescreen (~16:9): center with a single side column.
     - min_aspect_ratio: 1.5
       spec: "C,*"
       bias: "right"
@@ -365,7 +365,7 @@ general:
 | `center` | Swap the focused window into the center column. Running it again swaps the previous center back. |
 | `rotate [--ccw]` | Rotate windows through the columns by one slot, preserving the layout shape. `--ccw` rotates counter-clockwise. |
 
-Within a columns layout, `move` in a direction is grid-aware — it shifts the focused window between columns and stacks rather than breaking the layout.
+Within a columns layout, `move` in a direction is grid-aware — it shifts the focused window between and within columns rather than breaking the layout.
 
 ### Config: Stacking
 
@@ -375,7 +375,7 @@ A stack shows only one of its windows at a time, like i3's tabbed and stacked la
 - `stacked` — one full-width title row per window above the window.
 - `hidden` — no titles. While focused, the visible window's border uses `hidden_border_color`, so you can tell more windows are behind it.
 
-The active title uses `window_effects.focused_window.border.color` (dimmed when the stack isn't focused). Clicking a title focuses that window. Like in i3, `focus` and `move` left/right switch between the windows of a tabbed stack, and up/down between those of a stacked or hidden one. A new window opened in a stack joins it right after the focused one. Titles are drawn on Windows only; on macOS a stack works the same but shows no titles.
+The active title uses `window_effects.focused_window.border.color` (dimmed when the stack isn't focused). Clicking a title focuses that window. Like in i3, `focus` and `move` left/right switch between the windows of a tabbed stack, and up/down between those of a stacked or hidden one. Outside a columns layout, a new window opened in a stack joins it right after the focused one. Titles are drawn on Windows only; on macOS a stack works the same but shows no titles.
 
 ```yaml
 stacking:
@@ -390,7 +390,7 @@ stacking:
 | Command | Description |
 | --- | --- |
 | `stack-style [split\|tabbed\|stacked\|hidden]` | Stack the focused window's split in the given style, or `split` to turn stacking off. With no argument, uses `default_style`. A window directly under the workspace gets wrapped in a new split first. On a columns workspace, this restyles the focused window's column in the layout's spec instead. |
-| `stack-style --cycle` | Step through split, tabbed, stacked, hidden and back to split. |
+| `stack-style --cycle` | Move to the next style: from split to `stacking.default_style`, then on through tabbed, stacked, hidden and back to split. |
 
 ### Config: Window rules
 

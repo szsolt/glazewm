@@ -9,7 +9,7 @@ use wm_platform::NativeWindowWindowsExt;
 use crate::{
   commands::{
     window::run_window_rules,
-    workspace::{reapply_assigned_columns, sort_workspaces},
+    workspace::{reapply_assigned_columns, sort_workspaces, CenterChoice},
   },
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
   user_config::UserConfig,
@@ -146,7 +146,12 @@ fn update_workspace_configs(
   // A no-op for workspaces without columns.
   for workspace in state.workspaces() {
     workspace.set_assigned_layout(None);
-    reapply_assigned_columns(&workspace, None, state, config)?;
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Focused,
+      state,
+      config,
+    )?;
   }
 
   Ok(())

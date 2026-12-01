@@ -11,9 +11,7 @@ use crate::{
       attach_container, set_focused_descendant, stack_insert_target,
     },
     window::run_window_rules,
-    workspace::{
-      reapply_assigned_columns, workspace_center_window_id, DwindleInsert,
-    },
+    workspace::{reapply_assigned_columns, CenterChoice, DwindleInsert},
   },
   models::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
@@ -92,19 +90,13 @@ pub fn manage_window(
     // slots into the layout. This also covers startup, since every
     // existing window is managed through here. The new window takes the
     // center unless the config keeps the current one.
-    let preferred_center =
-      match config.value.general.columns_behavior.new_window {
-        NewWindowPlacement::Center => None,
-        NewWindowPlacement::Side => workspace_center_window_id(&workspace),
-      };
+    let center = match config.value.general.columns_behavior.new_window {
+      NewWindowPlacement::Center => CenterChoice::Focused,
+      NewWindowPlacement::Side => CenterChoice::Keep,
+    };
 
     if is_tiling
-      && reapply_assigned_columns(
-        &workspace,
-        preferred_center,
-        state,
-        config,
-      )?
+      && reapply_assigned_columns(&workspace, center, state, config)?
     {
       // The reapply rebuilds the workspace subtree, which can shuffle the
       // focus order and leave a displaced window carrying a stale focused

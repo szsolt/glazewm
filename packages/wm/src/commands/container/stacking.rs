@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
   commands::workspace::set_column_stack_style,
-  models::{Container, SplitContainer, TilingWindow},
+  models::{Container, SplitContainer, TilingWindow, WindowContainer},
   traits::{CommonGetters, TilingDirectionGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -42,6 +42,16 @@ pub fn is_hidden_stack_member(container: &Container) -> bool {
   })
 }
 
+/// The container itself if it is a window, else its most recently
+/// focused window. This is the window a stack's tab shows and focuses.
+pub fn focused_window_in(
+  container: &Container,
+) -> Option<WindowContainer> {
+  std::iter::once(container.clone())
+    .chain(container.descendant_focus_order())
+    .find_map(|container| container.as_window_container().ok())
+}
+
 /// Where a new window opened next to `focused` joins a stack: the
 /// stack, and the index right after the focused tab.
 ///
@@ -53,31 +63,78 @@ pub fn stack_insert_target(
     .map(|(stack, member)| (stack.into(), member.index() + 1))
 }
 
+/// What the `stack-style` command does to a stack's style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackStyleChange {
+  /// Sets the given style, or turns stacking off with `split`.
+  Set(StackStyleArg),
+  /// Moves one step along split, the default style, then on through
+  /// tabbed, stacked and hidden back to split.
+  Cycle,
+  /// Sets the configured default style.
+  Default,
+}
+
+impl StackStyleChange {
+  /// Builds the change from the command's arguments. The CLI never
+  /// passes both a style and `--cycle`.
+  #[must_use]
+  pub fn from_args(style: Option<StackStyleArg>, cycle: bool) -> Self {
+    match (style, cycle) {
+      (Some(style), _) => Self::Set(style),
+      (None, true) => Self::Cycle,
+      (None, false) => Self::Default,
+    }
+  }
+
+  /// The style a stack moves to from `current`. `None` means a plain
+  /// split.
+  #[must_use]
+  pub fn next_style(
+    self,
+    current: Option<StackStyle>,
+    default_style: StackStyle,
+  ) -> Option<StackStyle> {
+    match self {
+      Self::Set(style) => style.to_style(),
+      Self::Cycle => StackStyle::cycle(current, default_style),
+      Self::Default => Some(default_style),
+    }
+  }
+}
+
 /// Sets the stack style of the slot that holds `window`.
 ///
 /// On a columns workspace this restyles the window's column in the
 /// layout's spec instead (see `set_column_stack_style`).
 ///
 /// The slot is the window's parent split, so stacks can nest. A window
-/// directly under the workspace is first wrapped in a new split. With
-/// `cycle`, the style moves one step along split, tabbed, stacked,
-/// hidden; with neither `style` nor `cycle`, the configured default style
-/// is used.
+/// directly under the workspace is first wrapped in a new split, unless
+/// the change turns stacking off.
 pub fn set_stack_style(
   window: &TilingWindow,
-  style: Option<StackStyleArg>,
-  cycle: bool,
+  change: StackStyleChange,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   let workspace = window.workspace().context("No workspace.")?;
 
-  if !set_column_stack_style(window, style, cycle, state, config)? {
-    let split = stack_slot(window, config)?;
-    let new_style =
-      next_stack_style(split.stack_style(), style, cycle, config);
+  if !set_column_stack_style(window, change, state, config)? {
+    let parent_split = window
+      .parent()
+      .and_then(|parent| parent.as_split().cloned());
 
-    apply_stack_style(&split, new_style)?;
+    let new_style = change.next_style(
+      parent_split.as_ref().and_then(SplitContainer::stack_style),
+      config.value.stacking.default_style,
+    );
+
+    // A window directly under the workspace is already a plain split, so
+    // wrapping it just to turn stacking off would leave a stray split.
+    if new_style.is_some() || parent_split.is_some() {
+      let split = stack_slot(window, config)?;
+      apply_stack_style(&split, new_style)?;
+    }
   }
 
   // The border of the focused window depends on its stack's style.
@@ -88,24 +145,6 @@ pub fn set_stack_style(
     .queue_cursor_jump();
 
   Ok(())
-}
-
-/// The style `stack-style` moves a stack from `current` to: one step
-/// along the cycle with `cycle`, else `style`, else the configured
-/// default style. `None` means a plain split.
-pub fn next_stack_style(
-  current: Option<StackStyle>,
-  style: Option<StackStyleArg>,
-  cycle: bool,
-  config: &UserConfig,
-) -> Option<StackStyle> {
-  let default_style = config.value.stacking.default_style;
-
-  if cycle {
-    StackStyle::cycle(current, default_style)
-  } else {
-    style.map_or(Some(default_style), StackStyleArg::to_style)
-  }
 }
 
 /// The split whose stack style `stack-style` changes for `window`: its
@@ -164,7 +203,8 @@ mod tests {
   use crate::{
     commands::window::move_window_in_direction,
     models::{
-      Monitor, SplitContainer, TilingContainer, TilingWindow, Workspace,
+      Container, Monitor, SplitContainer, TilingContainer, TilingWindow,
+      Workspace,
     },
     test_utils::{mock_user_config, mock_wm_state},
     traits::PositionGetters,
@@ -195,8 +235,7 @@ mod tests {
 
     set_stack_style(
       &a,
-      Some(StackStyleArg::Stacked),
-      false,
+      StackStyleChange::Set(StackStyleArg::Stacked),
       &mut state,
       &config,
     )
@@ -267,12 +306,14 @@ mod tests {
     let mut state = mock_wm_state();
     let config = mock_user_config();
 
-    set_stack_style(&a, None, true, &mut state, &config).unwrap();
+    set_stack_style(&a, StackStyleChange::Cycle, &mut state, &config)
+      .unwrap();
     assert!(a.parent().unwrap().as_split().is_some());
 
     // Tabbed -> stacked -> hidden -> split.
     for _ in 0..3 {
-      set_stack_style(&a, None, true, &mut state, &config).unwrap();
+      set_stack_style(&a, StackStyleChange::Cycle, &mut state, &config)
+        .unwrap();
     }
 
     assert_eq!(a.parent().unwrap(), workspace.clone().into());
@@ -303,8 +344,7 @@ mod tests {
 
     set_stack_style(
       &b,
-      Some(StackStyleArg::Hidden),
-      false,
+      StackStyleChange::Set(StackStyleArg::Hidden),
       &mut state,
       &config,
     )
@@ -399,5 +439,54 @@ mod tests {
 
     assert_eq!(parent, split.into());
     assert_eq!(index, 1);
+  }
+
+  #[test]
+  fn split_on_a_window_under_the_workspace_adds_no_split() {
+    let (workspace, a, _, _) = three_windows();
+    let mut state = mock_wm_state();
+    let config = mock_user_config();
+
+    set_stack_style(
+      &a,
+      StackStyleChange::Set(StackStyleArg::Split),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    assert_eq!(a.parent().unwrap(), workspace.clone().into());
+    assert!(workspace.children().iter().all(Container::is_tiling_window));
+  }
+
+  #[test]
+  fn style_change_from_args_and_next_style() {
+    let tabbed = Some(StackStyle::Tabbed);
+
+    assert_eq!(
+      StackStyleChange::from_args(Some(StackStyleArg::Hidden), false)
+        .next_style(tabbed, StackStyle::Tabbed),
+      Some(StackStyle::Hidden)
+    );
+    assert_eq!(
+      StackStyleChange::from_args(Some(StackStyleArg::Split), false)
+        .next_style(tabbed, StackStyle::Tabbed),
+      None
+    );
+    assert_eq!(
+      StackStyleChange::from_args(None, true)
+        .next_style(tabbed, StackStyle::Hidden),
+      Some(StackStyle::Stacked)
+    );
+    assert_eq!(
+      StackStyleChange::from_args(None, true)
+        .next_style(None, StackStyle::Hidden),
+      Some(StackStyle::Hidden)
+    );
+    assert_eq!(
+      StackStyleChange::from_args(None, false)
+        .next_style(tabbed, StackStyle::Stacked),
+      Some(StackStyle::Stacked)
+    );
   }
 }

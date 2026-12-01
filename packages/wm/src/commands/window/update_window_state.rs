@@ -8,7 +8,7 @@ use crate::{
       move_container_within_tree, replace_container,
       resize_tiling_container,
     },
-    workspace::DwindleInsert,
+    workspace::{flatten_dwindle_leftovers, DwindleInsert},
   },
   models::{Container, InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
@@ -35,7 +35,7 @@ pub fn update_window_state(
 
   match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),
-    _ => set_non_tiling(window, target_state, state),
+    _ => set_non_tiling(window, target_state, state, config),
   }
 }
 
@@ -139,6 +139,7 @@ fn set_non_tiling(
   window: WindowContainer,
   target_state: WindowState,
   state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<WindowContainer> {
   // A window can only be updated to a minimized state if it is
   // natively minimized.
@@ -207,6 +208,12 @@ fn set_non_tiling(
         &workspace.clone().into(),
         window.index(),
       )?;
+
+      // Skipped mid-drag: the drag handler flattens the parent itself and
+      // the window may be dropped back into it.
+      if non_tiling_window.active_drag().is_none() {
+        flatten_dwindle_leftovers(&workspace, config)?;
+      }
 
       state
         .pending_sync

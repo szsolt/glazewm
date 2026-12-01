@@ -170,7 +170,8 @@ pub enum InvokeCommand {
     #[clap(value_enum, conflicts_with = "cycle")]
     style: Option<StackStyleArg>,
 
-    /// Move to the next style: split, tabbed, stacked, hidden, split.
+    /// Move to the next style: from split to `stacking.default_style`,
+    /// then on through tabbed, stacked, hidden and back to split.
     #[clap(long)]
     cycle: bool,
   },

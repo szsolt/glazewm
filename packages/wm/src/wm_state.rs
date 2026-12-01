@@ -32,9 +32,18 @@ use crate::{
 pub struct StackBarEntry {
   pub bar: StackBar,
 
-  /// Rect, content and z-order anchor of the last `StackBar::show`, or
-  /// `None` while hidden.
-  pub shown: Option<(Rect, StackBarContent, Option<WindowId>)>,
+  /// What the last `StackBar::show` drew, or `None` while hidden.
+  pub shown: Option<StackBarState>,
+}
+
+/// Where a stack's title strip sits and what it draws.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackBarState {
+  pub rect: Rect,
+  pub content: StackBarContent,
+
+  /// The window the strip sits directly above in z-order, else on top.
+  pub above: Option<WindowId>,
 }
 
 pub struct WmState {
@@ -52,21 +61,16 @@ pub struct WmState {
   /// workspace focus.
   pub recent_workspace_name: Option<String>,
 
-  /// Id of the window most recently phased out of the center slot,
-  /// whether by the `center` command or by another window taking the
-  /// center (e.g. a freshly opened window that auto-centers).
-  ///
-  /// Lets `center` toggle: when the center window is focused, it swaps
-  /// back with this window, enabling fast switching between two
-  /// windows.
-  pub last_centered_out: Option<Uuid>,
-
   /// The previously focused window that had focus effects applied.
   ///
   /// Used to efficiently update window effects by only removing focus
   /// effects from the previous window rather than all windows when focus
   /// changes.
   pub prev_effects_window: Option<WindowContainer>,
+
+  /// Id of the window that has the hidden-stack border color, so it is
+  /// reset once the window leaves its stack even with borders disabled.
+  pub hidden_border_window: Option<Uuid>,
 
   /// Time since a previously focused window was unmanaged or minimized.
   ///
@@ -110,8 +114,8 @@ impl WmState {
       dispatcher,
       pending_sync: PendingSync::default(),
       prev_effects_window: None,
+      hidden_border_window: None,
       recent_workspace_name: None,
-      last_centered_out: None,
       unmanaged_or_minimized_timestamp: None,
       binding_modes: Vec::new(),
       ignored_windows: Vec::new(),

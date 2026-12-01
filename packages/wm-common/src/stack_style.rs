@@ -3,22 +3,10 @@ use serde::{Deserialize, Serialize};
 
 /// How a stacked split shows its windows. Only one window of a stack is
 /// visible at a time.
-#[derive(
-  Clone,
-  Copy,
-  Debug,
-  Default,
-  Deserialize,
-  PartialEq,
-  Eq,
-  Serialize,
-  ValueEnum,
-)]
-#[clap(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StackStyle {
   /// One row of titles side by side above the window.
-  #[default]
   Tabbed,
   /// One full-width title row per window above the window.
   Stacked,

@@ -178,14 +178,21 @@ pub(super) fn spec_tokens(spec: &str) -> impl Iterator<Item = &str> {
     .filter(|token| !token.is_empty())
 }
 
+/// Spec suffix letter for each stack style, as in `C/t`.
+const STYLE_SUFFIXES: [(StackStyle, &str); 3] = [
+  (StackStyle::Tabbed, "t"),
+  (StackStyle::Stacked, "s"),
+  (StackStyle::Hidden, "h"),
+];
+
 /// Parses the stack style after a token's `/`: `t` (tabbed), `s`
 /// (stacked) or `h` (hidden).
 fn parse_stack_style(style: &str) -> anyhow::Result<StackStyle> {
-  match style.trim().to_ascii_lowercase().as_str() {
-    "t" => Ok(StackStyle::Tabbed),
-    "s" => Ok(StackStyle::Stacked),
-    "h" => Ok(StackStyle::Hidden),
-    _ => anyhow::bail!(
+  let suffix = style.trim().to_ascii_lowercase();
+
+  match STYLE_SUFFIXES.iter().find(|(_, s)| *s == suffix) {
+    Some((style, _)) => Ok(*style),
+    None => anyhow::bail!(
       "Stack style `/{style}` must be `/t` (tabbed), `/s` (stacked) or \
        `/h` (hidden)."
     ),
@@ -207,11 +214,13 @@ pub(super) fn with_token_style(
       }
 
       let body = token.split_once('/').map_or(token, |(body, _)| body);
-      match style {
+      let suffix = style.and_then(|style| {
+        STYLE_SUFFIXES.iter().find(|(s, _)| *s == style)
+      });
+
+      match suffix {
+        Some((_, suffix)) => format!("{body}/{suffix}"),
         None => body.to_string(),
-        Some(StackStyle::Tabbed) => format!("{body}/t"),
-        Some(StackStyle::Stacked) => format!("{body}/s"),
-        Some(StackStyle::Hidden) => format!("{body}/h"),
       }
     })
     .collect::<Vec<_>>()
@@ -484,6 +493,23 @@ impl ColumnShape {
   }
 }
 
+/// How many windows each of the spec's columns takes for `window_count`
+/// windows, in spec order.
+pub(super) fn token_window_counts(
+  kinds: &[ColumnKind],
+  window_count: usize,
+  bias: &ColumnBias,
+) -> Vec<usize> {
+  let has_center =
+    kinds.iter().any(|k| matches!(k, ColumnKind::Center { .. }));
+  let rest = window_count.saturating_sub(usize::from(has_center));
+
+  distribute_columns(kinds, has_center.then_some(()), vec![(); rest], bias)
+    .iter()
+    .map(Vec::len)
+    .collect()
+}
+
 /// The shape `kinds` lays out for `window_count` windows with the center
 /// at `center` width.
 ///
@@ -502,17 +528,7 @@ pub(super) fn laid_out_shape(
   let center_index = kinds
     .iter()
     .position(|k| matches!(k, ColumnKind::Center { .. }));
-
-  let rest = window_count - usize::from(center_index.is_some());
-  let counts = distribute_columns(
-    kinds,
-    center_index.map(|_| ()),
-    vec![(); rest],
-    bias,
-  )
-  .iter()
-  .map(Vec::len)
-  .collect::<Vec<_>>();
+  let counts = token_window_counts(kinds, window_count, bias);
 
   Some(ColumnShape::new(
     &counts,

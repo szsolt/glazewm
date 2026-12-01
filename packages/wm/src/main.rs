@@ -153,7 +153,7 @@ async fn start_wm(
   // Start listening for platform events after populating initial state.
   let mut window_listener = WindowListener::new(dispatcher)?;
   let mut display_listener = DisplayListener::new(dispatcher)?;
-  let mut stack_bar_listener = StackBarListener::new();
+  let mut stack_bar_listener = StackBarListener::new(dispatcher)?;
   let mut mouse_listener = MouseListener::new(
     if config.value.general.focus_follows_cursor {
       &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]

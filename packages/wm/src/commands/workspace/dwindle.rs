@@ -8,7 +8,7 @@ use super::is_dwindle;
 use crate::{
   commands::container::{
     flatten_child_split_containers, flatten_split_container,
-    wrap_in_split_container,
+    stack_insert_target, wrap_in_split_container,
   },
   models::{
     Container, SplitContainer, TilingContainer, TilingWindow, Workspace,
@@ -29,10 +29,21 @@ use crate::{
 /// its own helper in between: [`DwindleInsert::prepare`] picks the spot,
 /// the caller attaches the window at [`DwindleInsert::target`], then
 /// [`DwindleInsert::finish`] sets the exact halves.
+///
+/// When the anchor is inside a stack, the window joins that stack as a
+/// new tab right after the anchor's tab instead, and nothing is halved.
 #[derive(Debug)]
 pub struct DwindleInsert {
   parent: Container,
   index: usize,
+  /// The window being split and its parent's sizes, or `None` when the
+  /// window joins a stack.
+  halving: Option<Halving>,
+}
+
+/// What [`DwindleInsert::finish`] needs to split the anchor in half.
+#[derive(Debug)]
+struct Halving {
   anchor: TilingWindow,
   /// Tiling sizes of the target parent's children before the window is
   /// attached, so `finish` can undo the even re-spread `attach_container`
@@ -63,6 +74,16 @@ impl DwindleInsert {
       return Ok(None);
     };
 
+    if let Some((parent, index)) =
+      stack_insert_target(&anchor.clone().into())
+    {
+      return Ok(Some(Self {
+        parent,
+        index,
+        halving: None,
+      }));
+    }
+
     let rect = anchor.to_rect()?;
     let direction = if rect.width() >= rect.height() {
       TilingDirection::Horizontal
@@ -85,8 +106,7 @@ impl DwindleInsert {
       return Ok(Some(Self {
         parent: parent.into(),
         index: anchor.index() + 1,
-        anchor,
-        sizes,
+        halving: Some(Halving { anchor, sizes }),
       }));
     }
 
@@ -103,8 +123,7 @@ impl DwindleInsert {
     Ok(Some(Self {
       parent: split,
       index: 1,
-      anchor,
-      sizes,
+      halving: Some(Halving { anchor, sizes }),
     }))
   }
 
@@ -115,19 +134,24 @@ impl DwindleInsert {
 
   /// Sets the sizes once `window` is attached at [`Self::target`]: the
   /// anchor and the window share the anchor's old size equally, and every
-  /// other sibling keeps its size.
+  /// other sibling keeps its size. A no-op when the window joined a
+  /// stack.
   pub fn finish(&self, window: &TilingContainer) {
+    let Some(Halving { anchor, sizes }) = &self.halving else {
+      return;
+    };
+
     let mut anchor_size = 1.0;
 
-    for (container, size) in &self.sizes {
-      if container.id() == self.anchor.id() {
+    for (container, size) in sizes {
+      if container.id() == anchor.id() {
         anchor_size = *size;
       } else {
         container.set_tiling_size(*size);
       }
     }
 
-    self.anchor.set_tiling_size(anchor_size / 2.0);
+    anchor.set_tiling_size(anchor_size / 2.0);
     window.set_tiling_size(anchor_size / 2.0);
   }
 }
@@ -174,16 +198,21 @@ pub fn flatten_dwindle_leftovers(
 
 #[cfg(test)]
 mod tests {
-  use wm_common::{ParsedConfig, TilingDirection, WorkspaceLayout};
+  use wm_common::{
+    ParsedConfig, StackStyleArg, TilingDirection, WorkspaceLayout,
+  };
 
   use super::{flatten_dwindle_leftovers, DwindleInsert};
   use crate::{
     commands::{
-      container::{attach_container, set_focused_descendant},
+      container::{
+        attach_container, set_focused_descendant, set_stack_style,
+        StackStyleChange,
+      },
       window::unmanage_window,
       workspace::{
         assign_columns, assign_dwindle, effective_layout,
-        reapply_assigned_columns, unassign_columns,
+        reapply_assigned_columns, unassign_columns, CenterChoice,
       },
     },
     models::{
@@ -348,9 +377,13 @@ mod tests {
     let (mut state, workspace, _) = setup(3);
     let config = dwindle_config();
 
-    let reapplied =
-      reapply_assigned_columns(&workspace, None, &mut state, &config)
-        .unwrap();
+    let reapplied = reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Focused,
+      &mut state,
+      &config,
+    )
+    .unwrap();
     assert!(!reapplied);
   }
 
@@ -437,5 +470,28 @@ mod tests {
     assert_eq!(second.parent(), Some(workspace.clone().into()));
     assert_size(&windows[0], 0.5);
     assert_size(&second, 0.5);
+  }
+
+  /// A window opened while the focused window sits alone in a stack
+  /// joins that stack as its next tab instead of splitting it.
+  #[test]
+  fn open_beside_a_one_window_stack_joins_it() {
+    let (mut state, workspace, windows) = setup(1);
+    let config = dwindle_config();
+
+    set_stack_style(
+      &windows[0],
+      StackStyleChange::Set(StackStyleArg::Tabbed),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    let stack = windows[0].parent().unwrap();
+
+    let new = open(&workspace, &config);
+
+    assert_eq!(new.parent(), Some(stack.clone()));
+    assert_eq!(new.index(), 1);
+    assert_eq!(workspace.tiling_children().count(), 1);
   }
 }

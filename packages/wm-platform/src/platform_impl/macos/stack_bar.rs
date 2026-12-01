@@ -1,9 +1,23 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use crate::{Dispatcher, Rect, StackBarContent, StackBarId, WindowId};
+use tokio::sync::mpsc;
+
+use crate::{
+  Dispatcher, Rect, StackBarClick, StackBarContent, StackBarId, WindowId,
+};
 
 /// Source of unique ids for strips.
 static NEXT_ID: AtomicIsize = AtomicIsize::new(1);
+
+/// Implements [`StackBarListener::new`]. Strips draw nothing on macOS, so
+/// no click ever arrives.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn listen_for_stack_bar_clicks(
+  _event_tx: mpsc::UnboundedSender<StackBarClick>,
+  _dispatcher: &Dispatcher,
+) -> crate::Result<()> {
+  Ok(())
+}
 
 /// Platform-specific implementation of [`StackBar`]. Draws nothing.
 pub(crate) struct StackBar {

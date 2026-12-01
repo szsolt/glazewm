@@ -17,7 +17,10 @@ use windows::{
       PROCESS_QUERY_LIMITED_INFORMATION,
     },
     UI::{
-      HiDpi::GetDpiForWindow,
+      HiDpi::{
+        GetAwarenessFromDpiAwarenessContext, GetDpiForWindow,
+        GetWindowDpiAwarenessContext, DPI_AWARENESS_PER_MONITOR_AWARE,
+      },
       Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
       },
@@ -163,7 +166,22 @@ impl NativeWindow {
   }
 
   /// Implements [`NativeWindow::dpi`].
-  pub(crate) fn dpi(&self) -> crate::Result<u32> {
+  pub(crate) fn dpi(&self) -> crate::Result<Option<u32>> {
+    // SAFETY: Both calls only read the window's DPI awareness, and an
+    // invalid handle yields an unaware context rather than undefined
+    // behavior.
+    let awareness = unsafe {
+      GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(
+        self.hwnd(),
+      ))
+    };
+
+    // Unaware windows always report 96 and system-aware ones the primary
+    // monitor's DPI, whatever monitor they are on.
+    if awareness != DPI_AWARENESS_PER_MONITOR_AWARE {
+      return Ok(None);
+    }
+
     let dpi = unsafe { GetDpiForWindow(self.hwnd()) };
 
     // `GetDpiForWindow` returns 0 for an invalid window handle.
@@ -173,7 +191,7 @@ impl NativeWindow {
       ));
     }
 
-    Ok(dpi)
+    Ok(Some(dpi))
   }
 
   /// Implements [`NativeWindow::is_valid`].

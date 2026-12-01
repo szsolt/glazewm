@@ -8,8 +8,7 @@ use crate::{
     window::unmanage_window,
     workspace::{
       column_focus_after_close, deactivate_workspace,
-      flatten_dwindle_leftovers, reapply_assigned_columns,
-      workspace_center_window_id,
+      flatten_dwindle_leftovers, reapply_assigned_columns, CenterChoice,
     },
   },
   traits::{CommonGetters, WindowGetters},
@@ -31,9 +30,8 @@ pub fn handle_window_destroyed(
   if let Some(window) = found_window {
     let workspace = window.workspace().context("No workspace.")?;
 
-    // Note the current center before unmanaging so the reapply keeps it in
-    // place — closing a side window shouldn't move the center window.
-    let center = workspace_center_window_id(&workspace);
+    // Pick the next focus before unmanaging, while the column grid still
+    // holds the closing window.
     let focus_target = column_focus_after_close(&window, state, config)?;
 
     info!("Window closed: {window}");
@@ -57,7 +55,12 @@ pub fn handle_window_destroyed(
       // Re-tidy the workspace's columns or dwindle splits now a window's
       // gone.
       flatten_dwindle_leftovers(&workspace, config)?;
-      reapply_assigned_columns(&workspace, center, state, config)?;
+      reapply_assigned_columns(
+        &workspace,
+        CenterChoice::Keep,
+        state,
+        config,
+      )?;
     }
   }
 

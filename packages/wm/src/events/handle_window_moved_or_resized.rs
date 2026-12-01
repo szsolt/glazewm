@@ -518,9 +518,12 @@ fn update_drag_state(
       }
 
       // Flatten the parent split container if it only contains the window.
+      // A stack is kept, like `detach_container` does.
       // TODO: Consider doing this to `move_container_within_tree`, so that
       // the behavior is consistent.
-      if let Some(split_parent) = parent.as_split() {
+      if let Some(split_parent) =
+        parent.as_split().filter(|split| !split.is_stack())
+      {
         if split_parent.child_count() == 1 {
           flatten_split_container(split_parent.clone())?;
 

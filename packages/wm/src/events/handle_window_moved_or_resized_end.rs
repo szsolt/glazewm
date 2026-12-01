@@ -1,5 +1,4 @@
 use anyhow::Context;
-use uuid::Uuid;
 use wm_common::{
   try_warn, FullscreenStateConfig, TilingDirection, WindowState,
 };
@@ -11,7 +10,7 @@ use crate::{
     window::{set_window_size, update_window_state},
     workspace::{
       reapply_assigned_columns, reapply_columns_after_move,
-      workspace_center_rect, workspace_center_window_id,
+      workspace_center_rect, CenterChoice,
     },
   },
   events::update_floating_window_position,
@@ -115,14 +114,10 @@ pub fn handle_window_moved_or_resized_end(
         // Window is a temporary floating window that should be
         // reverted back to tiling.
 
-        // Capture the source workspace's center — its window id and the
-        // rect it fills — before the drop mutates the tree, so a columns
-        // reapply can keep it in place, or hand the center to the dropped
+        // Capture the rect the source workspace's center fills before the
+        // drop mutates the tree, so the center can go to the dropped
         // window when it lands on the center band.
         let source_workspace = window.workspace();
-        let source_center = source_workspace
-          .as_ref()
-          .and_then(workspace_center_window_id);
         let center_rect =
           source_workspace.as_ref().and_then(workspace_center_rect);
         let drop_x =
@@ -133,7 +128,6 @@ pub fn handle_window_moved_or_resized_end(
 
         reapply_columns_after_drop(
           source_workspace.as_ref(),
-          source_center,
           dropped_onto_center(center_rect, drop_x),
           &window,
           state,
@@ -180,12 +174,11 @@ pub fn handle_window_moved_or_resized_end(
 ///
 /// Dropped within its `source_workspace`, the window takes the center when
 /// it landed on the center band (`onto_center`), otherwise it falls into
-/// the nearest column by position while `source_center` stays the center.
+/// the nearest column by position while the center stays.
 /// Dropped onto a different columns workspace, it takes that workspace's
 /// center like a grid move. A no-op when neither workspace has columns.
 fn reapply_columns_after_drop(
   source_workspace: Option<&Workspace>,
-  source_center: Option<Uuid>,
   onto_center: bool,
   window: &WindowContainer,
   state: &mut WmState,
@@ -199,7 +192,6 @@ fn reapply_columns_after_drop(
     Some(source) if source.id() != dest_workspace.id() => {
       reapply_columns_after_move(
         source,
-        source_center,
         &dest_workspace,
         window.id(),
         state,
@@ -210,19 +202,14 @@ fn reapply_columns_after_drop(
       // Dropped onto the wide center → the window takes the center,
       // displacing the old one into a side column; otherwise keep the
       // pre-drop center and let the window slot in by position.
-      let preferred_center = if onto_center {
-        Some(window.id())
+      let center = if onto_center {
+        CenterChoice::Window(window.id())
       } else {
-        source_center
+        CenterChoice::Keep
       };
 
-      reapply_assigned_columns(
-        &dest_workspace,
-        preferred_center,
-        state,
-        config,
-      )
-      .map(|_| ())
+      reapply_assigned_columns(&dest_workspace, center, state, config)
+        .map(|_| ())
     }
   }
 }

@@ -7,8 +7,7 @@ use crate::{
     container::{move_container_within_tree, set_focused_descendant},
     workspace::{
       activate_workspace, flatten_dwindle_leftovers,
-      reapply_columns_after_move, workspace_center_window_id,
-      DwindleInsert,
+      reapply_columns_after_move, DwindleInsert,
     },
   },
   models::{Container, WindowContainer, WorkspaceTarget},
@@ -78,12 +77,10 @@ pub fn move_window_to_workspace(
       window.set_insertion_target(None);
     }
 
-    // Capture columns state before the move: the source's current center
-    // (so its layout re-tidies without shifting center) and the moving
-    // window (so it becomes the target's center on arrival).
+    // Note the moving window, so it becomes the target's center on
+    // arrival.
     let is_tiling = window.is_tiling_window();
     let moved_window_id = window.id();
-    let source_center = workspace_center_window_id(&current_workspace);
 
     // Focus target is `None` if the window is not focused.
     let focus_target = state.focus_target_after_removal(&window);
@@ -181,7 +178,6 @@ pub fn move_window_to_workspace(
 
       reapply_columns_after_move(
         &current_workspace,
-        source_center,
         &target_workspace,
         moved_window_id,
         state,

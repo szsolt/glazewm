@@ -11,7 +11,7 @@ use wm_common::{
 use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{
   Color, Rect, StackBar, StackBarContent, StackBarLayout, StackBarTab,
-  WindowId, WindowZOrder,
+  WindowZOrder,
 };
 #[cfg(target_os = "windows")]
 use wm_platform::{CornerStyle, OpacityValue};
@@ -19,11 +19,11 @@ use wm_platform::{CornerStyle, OpacityValue};
 #[cfg(target_os = "windows")]
 use crate::commands::container::enclosing_stack;
 use crate::{
-  commands::container::is_hidden_stack_member,
+  commands::container::{focused_window_in, is_hidden_stack_member},
   models::{Container, SplitContainer, WindowContainer},
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
-  wm_state::{StackBarEntry, WmState},
+  wm_state::{StackBarEntry, StackBarState, WmState},
 };
 
 pub fn platform_sync(
@@ -55,7 +55,9 @@ pub fn platform_sync(
     redraw_containers(&focused_container, state, config)?;
   }
 
-  sync_stack_bars(&focused_container, state, config);
+  if state.pending_sync.needs_stack_bars_update() {
+    sync_stack_bars(&focused_container, state, config);
+  }
 
   if state.pending_sync.needs_cursor_jump()
     && config.value.general.cursor_jump.enabled
@@ -69,9 +71,15 @@ pub fn platform_sync(
     // Keep reference to the previous window that had focus effects
     // applied.
     let prev_effects_window = state.prev_effects_window.clone();
+    let hidden_border_window = state.hidden_border_window.take();
 
     if let Ok(window) = focused_container.as_window_container() {
-      apply_window_effects(&window, true, config);
+      let had_override = hidden_border_window == Some(window.id());
+
+      if apply_window_effects(&window, true, had_override, config) {
+        state.hidden_border_window = Some(window.id());
+      }
+
       state.prev_effects_window = Some(window.clone());
     } else {
       state.prev_effects_window = None;
@@ -91,7 +99,8 @@ pub fn platform_sync(
       .filter(|window| window.id() != focused_container.id());
 
     for window in unfocused_windows {
-      apply_window_effects(&window, false, config);
+      let had_override = hidden_border_window == Some(window.id());
+      apply_window_effects(&window, false, had_override, config);
     }
   }
 
@@ -139,8 +148,10 @@ fn sync_stack_bars(
     }
 
     let result = match &target {
-      Some((rect, content, above)) => {
-        entry.bar.show(rect, content.clone(), *above)
+      Some(target) => {
+        entry
+          .bar
+          .show(&target.rect, target.content.clone(), target.above)
       }
       None => entry.bar.hide(),
     };
@@ -160,7 +171,7 @@ fn stack_bar_target(
   stack: &SplitContainer,
   focused_container: &Container,
   config: &UserConfig,
-) -> Option<(Rect, StackBarContent, Option<WindowId>)> {
+) -> Option<StackBarState> {
   if stack.strip_rows() == 0
     || !stack.workspace()?.is_displayed()
     || is_hidden_stack_member(&stack.clone().into())
@@ -208,16 +219,16 @@ fn stack_bar_target(
     .and_then(|child| focused_window_in(&child.into()))
     .map(|window| window.native().id());
 
-  Some((
+  Some(StackBarState {
     rect,
-    StackBarContent {
+    content: StackBarContent {
       layout,
       tabs,
       active_color,
       inactive_color,
     },
     above,
-  ))
+  })
 }
 
 /// Title of a stack's tab: its window's title, or for a sub-split the
@@ -237,14 +248,6 @@ fn tab_title(child: &Container) -> String {
   } else {
     format!("{title} (+{others})")
   }
-}
-
-/// The container itself if it is a window, else its most recently
-/// focused window.
-fn focused_window_in(container: &Container) -> Option<WindowContainer> {
-  std::iter::once(container.clone())
-    .chain(container.descendant_focus_order())
-    .find_map(|container| container.as_window_container().ok())
 }
 
 /// The color halfway between `a` and `b`.
@@ -664,22 +667,17 @@ fn reposition_window(
 /// Whether a window needs a corrective second `SetWindowPos` to be sized
 /// at the right scale for the monitor it's being placed on.
 ///
-/// A window whose DPI-awareness context still reflects a monitor other
-/// than its target is sized under the wrong scale by the first
-/// `SetWindowPos` (e.g. leaking onto the neighbouring monitor); a second
-/// call, once Windows has updated the window's DPI in response to the
-/// first, corrects it.
+/// The first `SetWindowPos` sizes a window under the DPI of the monitor it
+/// was on, so it can spill onto the next monitor. A second call, made once
+/// Windows has updated the window's DPI, corrects that.
 ///
-/// The mismatch is detected live by comparing the window's current DPI
-/// against its target monitor, so freshly-opened windows are caught too:
-/// the OS may spawn a window straight onto its target monitor, where the
-/// `has_pending_dpi_adjustment` hint (set only on a cross-monitor spawn)
-/// misses that the window's initial context carries the wrong DPI. That
-/// hint is still honoured as a fallback. A window already at the correct
-/// scale needs no second call.
+/// The window's DPI is compared with its target monitor's, which also
+/// catches a new window that opened straight onto a monitor with another
+/// DPI. The `has_pending_dpi_adjustment` hint, set when a window opens on
+/// one monitor and is placed on another, still counts as a fallback.
 #[cfg(target_os = "windows")]
 fn needs_dpi_scale_correction(window: &WindowContainer) -> bool {
-  let window_dpi = window.native().dpi().ok();
+  let window_dpi = window.native().dpi().ok().flatten();
   let monitor_dpi = window.monitor().map(|m| m.native_properties().dpi);
   let has_dpi_mismatch =
     matches!((window_dpi, monitor_dpi), (Some(w), Some(m)) if w != m);
@@ -724,13 +722,19 @@ fn jump_cursor(
   Ok(())
 }
 
+/// Applies the configured window effects to `window`.
+///
+/// `had_override` says whether the window last got the hidden-stack border
+/// color, so that color is cleared even when borders are disabled.
+///
+/// Returns whether the window now has the hidden-stack border color.
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn apply_window_effects(
-  // LINT: `window` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   window: &WindowContainer,
   is_focused: bool,
+  had_override: bool,
   config: &UserConfig,
-) {
+) -> bool {
   let window_effects = &config.value.window_effects;
 
   // LINT: `effect_config` is only used on Windows.
@@ -741,23 +745,26 @@ fn apply_window_effects(
     &window_effects.other_windows
   };
 
-  // The visible window of a hidden-style stack shows that more windows
-  // are behind it with its own border color while focused.
+  // While focused, the visible window of a hidden-style stack gets its
+  // own border color to show that more windows are behind it.
   #[cfg(target_os = "windows")]
-  let is_in_stack = enclosing_stack(&window.clone().into());
+  let hidden_stack_color = enclosing_stack(&window.clone().into())
+    .filter(|(stack, _)| {
+      is_focused && stack.stack_style() == Some(StackStyle::Hidden)
+    })
+    .map(|_| &config.value.stacking.hidden_border_color);
 
-  // Skip if both focused + non-focused window effects are disabled.
+  #[cfg(not(target_os = "windows"))]
+  let hidden_stack_color: Option<&Color> = None;
+
+  // Skip if both focused + non-focused window effects are disabled and
+  // there is no stack color to set or clear.
   #[cfg(target_os = "windows")]
   if window_effects.focused_window.border.enabled
     || window_effects.other_windows.border.enabled
-    || is_in_stack.is_some()
+    || hidden_stack_color.is_some()
+    || had_override
   {
-    let hidden_stack_color = is_in_stack
-      .filter(|(stack, _)| {
-        is_focused && stack.stack_style() == Some(StackStyle::Hidden)
-      })
-      .map(|_| &config.value.stacking.hidden_border_color);
-
     apply_border_effect(window, effect_config, hidden_stack_color);
   }
 
@@ -781,6 +788,8 @@ fn apply_window_effects(
   {
     apply_transparency_effect(window, effect_config);
   }
+
+  hidden_stack_color.is_some()
 }
 
 #[cfg(target_os = "windows")]
@@ -847,4 +856,79 @@ fn apply_transparency_effect(
   };
 
   _ = window.native().set_transparency(transparency);
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::StackStyle;
+  use wm_platform::StackBarLayout;
+
+  use super::{stack_bar_target, tab_title};
+  use crate::{
+    commands::container::set_focused_descendant,
+    models::{Monitor, SplitContainer, TilingWindow, Workspace},
+    test_utils::mock_user_config,
+  };
+
+  /// Builds a displayed workspace holding `stack[a, inner[b, c]]`, both
+  /// splits stacked with `style`, with `a` focused.
+  fn nested_stack(
+    style: StackStyle,
+  ) -> (SplitContainer, SplitContainer, TilingWindow, TilingWindow) {
+    let a = TilingWindow::mock().title("a".to_string()).call();
+    let b = TilingWindow::mock().title("b".to_string()).call();
+    let c = TilingWindow::mock().title("c".to_string()).call();
+    let inner = SplitContainer::mock()
+      .tiling_containers(vec![b.clone().into(), c.into()])
+      .call();
+    let stack = SplitContainer::mock()
+      .tiling_containers(vec![a.clone().into(), inner.clone().into()])
+      .call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![stack.clone().into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![workspace]).call();
+
+    stack.set_stack_style(Some(style));
+    inner.set_stack_style(Some(style));
+    set_focused_descendant(&a.clone().into(), None);
+
+    (stack, inner, a, b)
+  }
+
+  #[test]
+  fn strip_layout_follows_the_stack_style() {
+    let config = mock_user_config();
+
+    for (style, layout) in [
+      (StackStyle::Tabbed, Some(StackBarLayout::Tabs)),
+      (StackStyle::Stacked, Some(StackBarLayout::Rows)),
+      (StackStyle::Hidden, None),
+    ] {
+      let (stack, _, a, _) = nested_stack(style);
+      let target = stack_bar_target(&stack, &a.into(), &config);
+
+      assert_eq!(target.map(|target| target.content.layout), layout);
+    }
+  }
+
+  #[test]
+  fn strip_of_a_nested_stack_hides_with_its_tab() {
+    let config = mock_user_config();
+    let (_, inner, a, b) = nested_stack(StackStyle::Tabbed);
+
+    assert!(stack_bar_target(&inner, &a.into(), &config).is_none());
+
+    set_focused_descendant(&b.clone().into(), None);
+    assert!(stack_bar_target(&inner, &b.into(), &config).is_some());
+  }
+
+  #[test]
+  fn sub_split_tab_counts_the_other_windows() {
+    let (_, inner, a, b) = nested_stack(StackStyle::Tabbed);
+    set_focused_descendant(&b.into(), None);
+
+    assert_eq!(tab_title(&a.into()), "a");
+    assert_eq!(tab_title(&inner.into()), "b (+1)");
+  }
 }

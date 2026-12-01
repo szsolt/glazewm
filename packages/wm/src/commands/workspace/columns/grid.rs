@@ -177,11 +177,8 @@ impl ColumnGrid {
     let mut cols: Vec<Vec<TilingWindow>> = Vec::new();
     let mut fracs: Vec<f32> = Vec::new();
     let mut styles: Vec<Option<StackStyle>> = Vec::new();
-    for ((column, width), style) in self
-      .columns
-      .into_iter()
-      .zip(self.widths)
-      .zip(self.styles.into_iter().chain(std::iter::repeat(None)))
+    for ((column, width), style) in
+      self.columns.into_iter().zip(self.widths).zip(self.styles)
     {
       if !column.is_empty() {
         cols.push(column);
@@ -218,9 +215,8 @@ impl ColumnGrid {
       )?;
     }
 
-    // Phase 2: wrap each multi-window or stacked column into a vertical
-    // split. A plain single window column already sits directly under the
-    // workspace.
+    // Phase 2: wrap every column into a vertical split, except a single
+    // unstacked window, which already sits directly under the workspace.
     let mut column_entities: Vec<Container> = Vec::new();
     for (column, style) in cols.iter().zip(&styles) {
       if column.len() == 1 && style.is_none() {

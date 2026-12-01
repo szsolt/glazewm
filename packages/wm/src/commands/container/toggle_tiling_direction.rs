@@ -14,7 +14,8 @@ pub fn toggle_tiling_direction(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  // A stack always tiles vertically; use `stack-style split` first.
+  // A stack's direction comes from its style; use `stack-style split`
+  // first.
   if container
     .direction_container()
     .and_then(|parent| parent.as_split().cloned())

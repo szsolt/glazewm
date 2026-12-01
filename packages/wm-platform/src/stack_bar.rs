@@ -1,12 +1,6 @@
-use std::sync::Mutex;
-
 use tokio::sync::mpsc;
 
 use crate::{platform_impl, Color, Dispatcher, Rect, WindowId};
-
-/// Sender for strip clicks, set by the live `StackBarListener`.
-static CLICK_TX: Mutex<Option<mpsc::UnboundedSender<StackBarClick>>> =
-  Mutex::new(None);
 
 /// How a `StackBar` lays out its titles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,25 +85,20 @@ impl StackBar {
   }
 }
 
-/// Listens for clicks on the titles of every `StackBar`.
+/// Listens for clicks on the titles of every `StackBar` of an event
+/// loop.
 ///
-/// Only one listener receives clicks; creating a new one replaces the
-/// previous.
+/// An event loop sends its clicks to one listener: the one created last.
 pub struct StackBarListener {
   event_rx: mpsc::UnboundedReceiver<StackBarClick>,
 }
 
 impl StackBarListener {
   /// Creates a new [`StackBarListener`].
-  #[must_use]
-  pub fn new() -> Self {
+  pub fn new(dispatcher: &Dispatcher) -> crate::Result<Self> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-
-    if let Ok(mut click_tx) = CLICK_TX.lock() {
-      *click_tx = Some(event_tx);
-    }
-
-    Self { event_rx }
+    platform_impl::listen_for_stack_bar_clicks(event_tx, dispatcher)?;
+    Ok(Self { event_rx })
   }
 
   /// Returns the next title click.
@@ -117,20 +106,6 @@ impl StackBarListener {
   /// Returns `None` if the channel has been closed.
   pub async fn next_event(&mut self) -> Option<StackBarClick> {
     self.event_rx.recv().await
-  }
-}
-
-impl Default for StackBarListener {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-/// Sends a click to the live `StackBarListener`, if any.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn emit_click(click: StackBarClick) {
-  if let Ok(Some(click_tx)) = CLICK_TX.lock().as_deref() {
-    let _ = click_tx.send(click);
   }
 }
 
@@ -178,6 +153,6 @@ mod tests {
       tab_bounds(StackBarLayout::Rows, 2, 300, 48),
       vec![(0, 0, 300, 24), (0, 24, 300, 48)]
     );
-    assert!(tab_bounds(StackBarLayout::Tabs, 0, 300, 24).is_empty());
+    assert_eq!(tab_bounds(StackBarLayout::Tabs, 0, 300, 24), vec![]);
   }
 }

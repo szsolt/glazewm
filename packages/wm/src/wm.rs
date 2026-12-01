@@ -18,7 +18,7 @@ use crate::{
   commands::{
     container::{
       focus_container_by_id, focus_in_direction, set_stack_style,
-      set_tiling_direction, toggle_tiling_direction,
+      set_tiling_direction, toggle_tiling_direction, StackStyleChange,
     },
     general::{
       cycle_focus, disable_binding_mode, enable_binding_mode,
@@ -35,7 +35,7 @@ use crate::{
       assign_dwindle, effective_columns, focus_workspace, is_dwindle,
       move_window_in_columns, move_workspace_in_direction,
       next_columns_layout, reapply_assigned_columns, unassign_columns,
-      update_workspace_config, workspace_center_window_id,
+      update_workspace_config, CenterChoice,
     },
   },
   events::{
@@ -359,9 +359,13 @@ impl WindowManager {
         } else if args.is_unset()
           && effective_columns(&workspace, config)?.is_some()
         {
-          let center = workspace_center_window_id(&workspace);
-          reapply_assigned_columns(&workspace, center, state, config)
-            .map(|_| ())
+          reapply_assigned_columns(
+            &workspace,
+            CenterChoice::Keep,
+            state,
+            config,
+          )
+          .map(|_| ())
         } else {
           let layout = next_columns_layout(
             &workspace,
@@ -369,7 +373,13 @@ impl WindowManager {
             args.centers_or_default(),
             &args.bias_or_default(),
           )?;
-          apply_layout(&workspace, &layout, None, state, config)
+          apply_layout(
+            &workspace,
+            &layout,
+            CenterChoice::Focused,
+            state,
+            config,
+          )
         }
       }
       InvokeCommand::AssignColumns(args) => {
@@ -407,9 +417,12 @@ impl WindowManager {
       }
       InvokeCommand::StackStyle { style, cycle } => {
         match subject_container.as_tiling_window() {
-          Some(window) => {
-            set_stack_style(window, *style, *cycle, state, config)
-          }
+          Some(window) => set_stack_style(
+            window,
+            StackStyleChange::from_args(*style, *cycle),
+            state,
+            config,
+          ),
           None => Ok(()),
         }
       }
@@ -439,11 +452,9 @@ impl WindowManager {
         match subject_container.as_window_container() {
           Ok(window) => {
             if let Some(direction) = &args.direction {
-              // Within a workspace's columns, move relocates the window
-              // inside the declarative grid; at the grid's edge (or with
-              // no columns) it falls back to the default
-              // mover, which carries the window to the
-              // neighbouring workspace/monitor.
+              // On a columns workspace, move stays inside the grid and
+              // hands off to the next monitor at the edge. Without
+              // columns it falls back to the default mover.
               if !move_window_in_columns(
                 &window, direction, state, config,
               )? {

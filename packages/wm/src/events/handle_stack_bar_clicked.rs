@@ -1,8 +1,9 @@
 use wm_platform::StackBarClick;
 
 use crate::{
-  commands::container::focus_container_by_id, models::Container,
-  traits::CommonGetters, wm_state::WmState,
+  commands::container::{focus_container_by_id, focused_window_in},
+  traits::CommonGetters,
+  wm_state::WmState,
 };
 
 /// Focuses the window behind the clicked title of a stack's strip. A
@@ -23,12 +24,7 @@ pub fn handle_stack_bar_clicked(
   let target = state
     .container_by_id(stack_id)
     .and_then(|stack| stack.tiling_children().nth(click.index))
-    .map(Container::from)
-    .and_then(|tab| {
-      std::iter::once(tab.clone())
-        .chain(tab.descendant_focus_order())
-        .find_map(|container| container.as_window_container().ok())
-    });
+    .and_then(|tab| focused_window_in(&tab.into()));
 
   if let Some(target) = target {
     tracing::info!("Stack bar title clicked: {target}");
