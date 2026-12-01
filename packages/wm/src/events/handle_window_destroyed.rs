@@ -8,7 +8,8 @@ use crate::{
     window::unmanage_window,
     workspace::{
       column_focus_after_close, deactivate_workspace,
-      reapply_assigned_columns, workspace_center_window_id,
+      flatten_dwindle_leftovers, reapply_assigned_columns,
+      workspace_center_window_id,
     },
   },
   traits::{CommonGetters, WindowGetters},
@@ -53,7 +54,9 @@ pub fn handle_window_destroyed(
     {
       deactivate_workspace(workspace, state)?;
     } else {
-      // Re-tidy the workspace's columns (if any) now a window's gone.
+      // Re-tidy the workspace's columns or dwindle splits now a window's
+      // gone.
+      flatten_dwindle_leftovers(&workspace, config)?;
       reapply_assigned_columns(&workspace, center, state, config)?;
     }
   }

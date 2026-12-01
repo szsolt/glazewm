@@ -12,7 +12,10 @@ mod spec;
 
 use anyhow::Context;
 use uuid::Uuid;
-use wm_common::{ColumnBias, ColumnLayout, FocusAfterClose};
+use wm_common::{
+  ColumnBias, ColumnLayout, DefaultLayout, FocusAfterClose, NamedLayout,
+  WorkspaceLayout,
+};
 use wm_platform::{Direction, Rect};
 
 use self::{
@@ -142,10 +145,10 @@ pub fn apply_layout(
 }
 
 /// Assigns a column layout to the workspace and applies it immediately.
-/// The assignment is stored on the workspace and reapplied whenever the
-/// workspace is focused (see `focus_workspace`), until it is unassigned or
-/// the config is reloaded. Runtime assignments are ephemeral; edit
-/// `config.yaml` to persist.
+/// The assignment is stored as the workspace's runtime layout and
+/// reapplied whenever the workspace is focused (see `focus_workspace`),
+/// until it is unassigned or the config is reloaded. Runtime assignments
+/// are ephemeral; edit `config.yaml` to persist.
 pub fn assign_columns(
   workspace: &Workspace,
   spec: &str,
@@ -161,51 +164,97 @@ pub fn assign_columns(
     resized_center: None,
   };
 
-  let mut workspace_config = workspace.config();
-  workspace_config.columns = Some(layout.clone());
-  workspace.set_config(workspace_config);
+  workspace
+    .set_assigned_layout(Some(WorkspaceLayout::Columns(layout.clone())));
 
   apply_layout(workspace, &layout, None, state, config)
 }
 
-/// Clears any column layout assigned to the workspace, so switching to it
-/// no longer reapplies a layout. The current arrangement is left
-/// untouched.
-pub fn unassign_columns(workspace: &Workspace) {
-  let mut workspace_config = workspace.config();
-  workspace_config.columns = None;
-  workspace.set_config(workspace_config);
+/// Makes dwindle the workspace's runtime layout, so new windows split the
+/// focused window along its longer side. Existing windows stay where they
+/// are. Cleared by `unassign-columns` or a config reload.
+pub fn assign_dwindle(workspace: &Workspace) {
+  workspace.set_assigned_layout(Some(WorkspaceLayout::Dwindle));
 }
 
-/// Resolves the columns a workspace should currently use: its own assigned
-/// `columns` if set, otherwise the first `general.default_columns` rule
-/// whose aspect-ratio band contains the workspace's current monitor's
-/// aspect ratio (`width / height`).
+/// Clears the layout picked at runtime (columns or dwindle), so the
+/// workspace falls back to its config and the monitor-shape defaults. The
+/// current arrangement is left untouched.
+pub fn unassign_columns(workspace: &Workspace) {
+  workspace.set_assigned_layout(None);
+}
+
+/// Resolves the layout a workspace should currently use. The first of
+/// these that applies wins:
 ///
-/// Returns `None` when the workspace has no assignment and matches no
-/// default rule (or matches an explicit `default`/`none` rule), in which
-/// case the workspace keeps the default tiling. Re-resolved on every
-/// reapply, so a workspace moved to a differently-shaped monitor picks up
-/// that monitor's default.
+/// 1. The layout picked at runtime (`assign-columns`, `assign-dwindle`).
+/// 2. The workspace's own `columns` or `layout` config.
+/// 3. The first `general.default_columns` rule whose aspect-ratio band
+///    contains the current monitor's `width / height`.
+/// 4. `general.default_layout`, where `columns` means plain tiling.
+///
+/// Re-resolved on every reapply, so a workspace moved to a
+/// differently-shaped monitor picks up that monitor's default.
+pub fn effective_layout(
+  workspace: &Workspace,
+  config: &UserConfig,
+) -> anyhow::Result<WorkspaceLayout> {
+  if let Some(layout) = workspace.assigned_layout() {
+    return Ok(layout);
+  }
+
+  let workspace_config = workspace.config();
+  if let Some(columns) = workspace_config.columns {
+    return Ok(WorkspaceLayout::Columns(columns));
+  }
+
+  if let Some(NamedLayout::Dwindle) = workspace_config.layout {
+    return Ok(WorkspaceLayout::Dwindle);
+  }
+
+  if let Some(default_columns) = &config.value.general.default_columns {
+    let monitor_rect =
+      workspace.monitor().context("No monitor.")?.to_rect()?;
+    #[allow(clippy::cast_precision_loss)]
+    let aspect_ratio =
+      monitor_rect.width() as f32 / monitor_rect.height() as f32;
+
+    if let Some(layout) = default_columns.layout_for(aspect_ratio) {
+      return Ok(layout);
+    }
+  }
+
+  Ok(match config.value.general.default_layout {
+    DefaultLayout::Columns => WorkspaceLayout::Plain,
+    DefaultLayout::Dwindle => WorkspaceLayout::Dwindle,
+  })
+}
+
+/// Whether the workspace currently uses the dwindle layout (see
+/// [`effective_layout`]).
+pub fn is_dwindle(
+  workspace: &Workspace,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  Ok(matches!(
+    effective_layout(workspace, config)?,
+    WorkspaceLayout::Dwindle
+  ))
+}
+
+/// Resolves the columns a workspace should currently use (see
+/// [`effective_layout`]).
+///
+/// Returns `None` when the workspace's layout is dwindle or plain tiling,
+/// in which case the columns code leaves its windows alone.
 pub fn effective_columns(
   workspace: &Workspace,
   config: &UserConfig,
 ) -> anyhow::Result<Option<ColumnLayout>> {
-  if let Some(columns) = workspace.config().columns {
-    return Ok(Some(columns));
-  }
-
-  let Some(default_columns) = &config.value.general.default_columns else {
-    return Ok(None);
-  };
-
-  let monitor_rect =
-    workspace.monitor().context("No monitor.")?.to_rect()?;
-  #[allow(clippy::cast_precision_loss)]
-  let aspect_ratio =
-    monitor_rect.width() as f32 / monitor_rect.height() as f32;
-
-  Ok(default_columns.columns_for(aspect_ratio))
+  Ok(match effective_layout(workspace, config)? {
+    WorkspaceLayout::Columns(columns) => Some(columns),
+    WorkspaceLayout::Dwindle | WorkspaceLayout::Plain => None,
+  })
 }
 
 /// Reapplies the workspace's effective columns, if any (see
@@ -431,24 +480,32 @@ fn width_basis(workspace: &Workspace) -> anyhow::Result<WidthBasis> {
 /// Records the workspace's current center-column width into its assigned
 /// columns, so a manual resize of the center becomes the width used by
 /// later reapplies (window add/remove, switch-in), even over the spec's
-/// own `C:<width>`. Call this after a user resize; the runtime value lives
-/// on the workspace config and is cleared by assigning a new layout,
-/// config reload or restart.
+/// own `C:<width>`. Call this after a user resize. The width goes into the
+/// runtime layout when one is assigned, else into the workspace config;
+/// either is reset by assigning a new layout, config reload or restart.
 ///
 /// A no-op when the workspace has no assigned columns or no laid-out
 /// center column (fewer than two tiling windows).
 pub fn store_center_width(workspace: &Workspace) {
-  let mut config = workspace.config();
-  let Some(columns) = config.columns.as_mut() else {
-    return;
-  };
-
   let Some(width) = workspace_center_width(workspace) else {
     return;
   };
 
-  columns.resized_center = Some(width);
-  workspace.set_config(config);
+  match workspace.assigned_layout() {
+    Some(WorkspaceLayout::Columns(mut columns)) => {
+      columns.resized_center = Some(width);
+      workspace
+        .set_assigned_layout(Some(WorkspaceLayout::Columns(columns)));
+    }
+    Some(WorkspaceLayout::Dwindle | WorkspaceLayout::Plain) => {}
+    None => {
+      let mut config = workspace.config();
+      if let Some(columns) = config.columns.as_mut() {
+        columns.resized_center = Some(width);
+        workspace.set_config(config);
+      }
+    }
+  }
 }
 
 /// Id of the focused tiling window on the workspace, if any.
@@ -739,7 +796,9 @@ pub fn move_window_in_columns(
 #[cfg(test)]
 mod tests {
   use uuid::Uuid;
-  use wm_common::{ColumnBias, ColumnLayout, ParsedConfig};
+  use wm_common::{
+    ColumnBias, ColumnLayout, ParsedConfig, WorkspaceLayout,
+  };
   use wm_platform::{Direction, Rect};
 
   use super::{
@@ -1527,10 +1586,11 @@ mod tests {
       &config,
     )
     .unwrap();
-    assert!(workspace.config().columns.is_some());
+    assert!(workspace.assigned_layout().is_some());
 
     unassign_columns(&workspace);
-    assert!(workspace.config().columns.is_none());
+    assert!(workspace.assigned_layout().is_none());
+    assert_eq!(effective_columns(&workspace, &config).unwrap(), None);
   }
 
   /// The center window id is the top of the `C` column.
@@ -1581,7 +1641,12 @@ mod tests {
     center.set_tiling_size(0.7);
     store_center_width(&workspace);
 
-    let stored = workspace.config().columns.unwrap().resized_center;
+    let Some(WorkspaceLayout::Columns(stored)) =
+      workspace.assigned_layout()
+    else {
+      panic!("Expected assigned columns.");
+    };
+    let stored = stored.resized_center;
     assert!((stored.unwrap() - 0.7).abs() < 1e-3);
   }
 

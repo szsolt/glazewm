@@ -32,10 +32,10 @@ use crate::{
     },
     workspace::{
       apply_center, apply_layout, apply_rotate, assign_columns,
-      effective_columns, focus_workspace, move_window_in_columns,
-      move_workspace_in_direction, next_columns_layout,
-      reapply_assigned_columns, unassign_columns, update_workspace_config,
-      workspace_center_window_id,
+      assign_dwindle, effective_columns, focus_workspace, is_dwindle,
+      move_window_in_columns, move_workspace_in_direction,
+      next_columns_layout, reapply_assigned_columns, unassign_columns,
+      update_workspace_config, workspace_center_window_id,
     },
   },
   events::{
@@ -347,8 +347,12 @@ impl WindowManager {
         // (its own assignment, or a monitor-shape-derived
         // `general.default_columns` rule) rather than clobbering them with
         // the command defaults, keeping the current center in place. Any
-        // explicit argument applies a one-shot layout instead.
-        if args.is_unset()
+        // explicit argument applies a one-shot layout instead. A bare
+        // `columns` leaves a dwindle workspace alone.
+        if args.is_unset() && is_dwindle(&workspace, config)? {
+          tracing::debug!("Skipping `columns` on a dwindle workspace.");
+          Ok(())
+        } else if args.is_unset()
           && effective_columns(&workspace, config)?.is_some()
         {
           let center = workspace_center_window_id(&workspace);
@@ -390,15 +394,32 @@ impl WindowManager {
         unassign_columns(&workspace);
         Ok(())
       }
+      InvokeCommand::AssignDwindle => {
+        let workspace =
+          subject_container.workspace().context("No workspace.")?;
+
+        assign_dwindle(&workspace);
+        Ok(())
+      }
       InvokeCommand::Rotate(args) => {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
+
+        if is_dwindle(&workspace, config)? {
+          tracing::debug!("Skipping `rotate` on a dwindle workspace.");
+          return Ok(());
+        }
 
         apply_rotate(&workspace, args.ccw, state, config)
       }
       InvokeCommand::Center => {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
+
+        if is_dwindle(&workspace, config)? {
+          tracing::debug!("Skipping `center` on a dwindle workspace.");
+          return Ok(());
+        }
 
         apply_center(&workspace, state, config)
       }

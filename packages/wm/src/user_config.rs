@@ -88,8 +88,23 @@ impl UserConfig {
     // TODO: Improve error formatting of serde_yaml errors. Something
     // similar to https://github.com/AlexanderThaller/format_serde_error
     let config_value = serde_yaml::from_str(&config_str)?;
+    Self::validate(&config_value)?;
 
     Ok((config_value, config_str))
+  }
+
+  /// Checks rules that span several fields, which serde can't express.
+  fn validate(config: &ParsedConfig) -> anyhow::Result<()> {
+    for workspace in &config.workspaces {
+      if workspace.columns.is_some() && workspace.layout.is_some() {
+        anyhow::bail!(
+          "Workspace \"{}\" sets both `columns` and `layout`; keep one.",
+          workspace.name
+        );
+      }
+    }
+
+    Ok(())
   }
 
   /// Initializes a new config file from the sample config resource.

@@ -142,8 +142,10 @@ fn update_workspace_configs(
   // Reapply assigned columns now configs are refreshed, so editing a
   // workspace's `columns` and reloading takes effect immediately. The
   // configs were just replaced from the file, so this also discards any
-  // runtime manual center resize. A no-op for workspaces without columns.
+  // runtime manual center resize. Runtime layout choices are dropped too.
+  // A no-op for workspaces without columns.
   for workspace in state.workspaces() {
+    workspace.set_assigned_layout(None);
     reapply_assigned_columns(&workspace, None, state, config)?;
   }
 

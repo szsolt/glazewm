@@ -162,6 +162,7 @@ pub enum InvokeCommand {
   Columns(InvokeColumnsCommand),
   AssignColumns(InvokeColumnsCommand),
   UnassignColumns,
+  AssignDwindle,
   Rotate(InvokeRotateCommand),
   Center,
   Move(InvokeMoveCommand),

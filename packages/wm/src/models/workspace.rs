@@ -7,7 +7,8 @@ use std::{
 use anyhow::Context;
 use uuid::Uuid;
 use wm_common::{
-  ContainerDto, GapsConfig, TilingDirection, WorkspaceConfig, WorkspaceDto,
+  ContainerDto, GapsConfig, TilingDirection, WorkspaceConfig,
+  WorkspaceDto, WorkspaceLayout,
 };
 use wm_platform::{Rect, RectDelta};
 
@@ -34,6 +35,10 @@ struct WorkspaceInner {
   tiling_direction: TilingDirection,
   /// Window in the `C` column of the workspace's columns layout, if any.
   center_window_id: Option<Uuid>,
+  /// Layout picked at runtime with `assign-columns` or `assign-dwindle`.
+  /// Wins over the workspace config until unassigned or the config
+  /// reloads.
+  assigned_layout: Option<WorkspaceLayout>,
 }
 
 impl Workspace {
@@ -51,6 +56,7 @@ impl Workspace {
       gaps_config,
       tiling_direction,
       center_window_id: None,
+      assigned_layout: None,
     };
 
     Self(Rc::new(RefCell::new(workspace)))
@@ -79,6 +85,17 @@ impl Workspace {
   /// without a center.
   pub fn set_center_window_id(&self, id: Option<Uuid>) {
     self.0.borrow_mut().center_window_id = id;
+  }
+
+  /// Layout picked at runtime, if any (see `assign_columns` and
+  /// `assign_dwindle`).
+  pub fn assigned_layout(&self) -> Option<WorkspaceLayout> {
+    self.0.borrow().assigned_layout.clone()
+  }
+
+  /// Sets or clears the layout picked at runtime.
+  pub fn set_assigned_layout(&self, layout: Option<WorkspaceLayout>) {
+    self.0.borrow_mut().assigned_layout = layout;
   }
 
   /// Whether the workspace is currently displayed by the parent monitor.

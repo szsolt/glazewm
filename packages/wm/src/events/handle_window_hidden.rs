@@ -7,8 +7,8 @@ use crate::{
     container::set_focused_descendant,
     window::unmanage_window,
     workspace::{
-      column_focus_after_close, reapply_assigned_columns,
-      workspace_center_window_id,
+      column_focus_after_close, flatten_dwindle_leftovers,
+      reapply_assigned_columns, workspace_center_window_id,
     },
   },
   traits::{CommonGetters, WindowGetters},
@@ -60,6 +60,7 @@ pub fn handle_window_hidden(
 
       // Re-tidy the workspace's columns (if any) now a window's gone.
       if let Some(workspace) = workspace {
+        flatten_dwindle_leftovers(&workspace, config)?;
         reapply_assigned_columns(&workspace, center, state, config)?;
       }
     }

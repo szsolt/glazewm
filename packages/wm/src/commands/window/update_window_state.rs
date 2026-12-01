@@ -3,8 +3,12 @@ use tracing::{info, warn};
 use wm_common::WindowState;
 
 use crate::{
-  commands::container::{
-    move_container_within_tree, replace_container, resize_tiling_container,
+  commands::{
+    container::{
+      move_container_within_tree, replace_container,
+      resize_tiling_container,
+    },
+    workspace::DwindleInsert,
   },
   models::{Container, InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
@@ -49,9 +53,15 @@ fn set_tiling(
   let workspace =
     window.workspace().context("Window has no workspace.")?;
 
+  // On a dwindle workspace the window splits the focused tiling window
+  // instead of going back to where it was.
+  let dwindle = DwindleInsert::prepare(&workspace, config)?;
+
   // Check whether insertion target is still valid.
-  let insertion_target =
-    window.insertion_target().filter(|insertion_target| {
+  let insertion_target = window
+    .insertion_target()
+    .filter(|_| dwindle.is_none())
+    .filter(|insertion_target| {
       insertion_target
         .target_parent
         .workspace()
@@ -61,13 +71,16 @@ fn set_tiling(
   // Get the position in the tree to insert the new tiling window. This
   // will be the window's previous tiling position if it has one, or
   // instead beside the last focused tiling window in the workspace.
-  let (target_parent, target_index) = insertion_target
+  let (target_parent, target_index) = dwindle
     .as_ref()
-    .map(|insertion_target| {
-      (
-        insertion_target.target_parent.clone(),
-        insertion_target.target_index,
-      )
+    .map(DwindleInsert::target)
+    .or_else(|| {
+      insertion_target.as_ref().map(|insertion_target| {
+        (
+          insertion_target.target_parent.clone(),
+          insertion_target.target_index,
+        )
+      })
     })
     // Fallback to the last focused tiling window within the workspace.
     .or_else(|| {
@@ -95,6 +108,10 @@ fn set_tiling(
     target_index,
     state,
   )?;
+
+  if let Some(dwindle) = &dwindle {
+    dwindle.finish(&tiling_window.clone().into());
+  }
 
   #[allow(clippy::cast_precision_loss)]
   if let Some(insertion_target) = &insertion_target {

@@ -6,11 +6,12 @@ use crate::{
   commands::{
     container::{move_container_within_tree, set_focused_descendant},
     workspace::{
-      activate_workspace, reapply_columns_after_move,
-      workspace_center_window_id,
+      activate_workspace, flatten_dwindle_leftovers,
+      reapply_columns_after_move, workspace_center_window_id,
+      DwindleInsert,
     },
   },
-  models::{WindowContainer, WorkspaceTarget},
+  models::{Container, WindowContainer, WorkspaceTarget},
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -98,8 +99,28 @@ pub fn move_window_to_workspace(
       .filter_map(|descendant| descendant.as_window_container().ok())
       .find(|descendant| descendant.state() == WindowState::Tiling);
 
+    let dwindle = if is_tiling {
+      DwindleInsert::prepare(&target_workspace, config)?
+    } else {
+      None
+    };
+
     // Insert the window into the target workspace.
     match (window.is_tiling_window(), insertion_sibling.is_some()) {
+      (true, _) if dwindle.is_some() => {
+        if let Some(dwindle) = &dwindle {
+          let (target_parent, target_index) = dwindle.target();
+          move_container_within_tree(
+            &window.clone().into(),
+            &target_parent,
+            target_index,
+            state,
+          )?;
+
+          let container: Container = window.clone().into();
+          dwindle.finish(&container.as_tiling_container()?);
+        }
+      }
       (true, true) => {
         if let Some(insertion_sibling) = insertion_sibling {
           move_container_within_tree(
@@ -156,6 +177,8 @@ pub fn move_window_to_workspace(
 
     // Reapply assigned columns now the window has changed workspaces.
     if is_tiling {
+      flatten_dwindle_leftovers(&current_workspace, config)?;
+
       reapply_columns_after_move(
         &current_workspace,
         source_center,

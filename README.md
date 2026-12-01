@@ -320,6 +320,25 @@ general:
     - spec: default
 ```
 
+**Dwindle.** On a dwindle workspace each new tiling window splits the focused window in half along its longer side, like i3 with `autotiling`: the first window fills the screen, the second takes the right half, the third the bottom of that half, and so on. Moving a window to the workspace or switching a floating window back to tiling places it the same way; drag-and-drop still drops it where you let go. Closing a window gives its space back to the window it was split from. Dwindle doesn't move windows that are already open, and `columns` (with no spec), `center` and `rotate` do nothing on a dwindle workspace.
+
+A workspace picks its layout from the first of these that applies: a layout picked with a key (`assign-columns`, `assign-dwindle`), the workspace's own `columns` or `layout`, the first matching `default_columns` rule, then `general.default_layout`. A rule or workspace sets either a columns `spec` or `layout: dwindle`, never both. `spec: default` still means normal tiling, so it is how you opt one monitor shape out of a dwindle default.
+
+```yaml
+general:
+  # `columns` (the default) tiles normally where no spec applies; `dwindle` dwindles there.
+  default_layout: columns
+  default_columns:
+    - min_aspect_ratio: 2.1
+      spec: "*,C,*"
+    - min_aspect_ratio: 1.5
+      layout: dwindle
+
+workspaces:
+  - name: "7"
+    layout: dwindle
+```
+
 **Behavior.** `general.columns_behavior` tunes how layouts react to windows and workspace switches. The defaults are shown below.
 
 ```yaml
@@ -339,7 +358,8 @@ general:
 | --- | --- |
 | `columns [<spec>[;<spec>...]] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Apply a one-shot layout to the focused workspace. Bare `columns` re-asserts the assigned layout; with no assignment it defaults to `*,C,*`. A `;` list of specs (e.g. `*,C:70%,*;1:3,C:45%,*`) or multiple `--center` values (e.g. `0.7,0.99`) cycle on each invocation, but not both at once. If the workspace has an assigned layout or a matching `default_columns` rule, that layout comes back on the next window open or close; bind `assign-columns` to keep the layout instead. |
 | `assign-columns [<spec>[;<spec>...]] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Assign a persistent layout to the focused workspace (equivalent to setting `columns` in the config). A list cycles as with `columns`, and the chosen layout is the one assigned. |
-| `unassign-columns` | Clear the workspace's assigned layout. The windows stay where they are; later window changes follow `default_columns`, or normal tiling when no rule matches. Run `columns` afterwards to apply the default right away. |
+| `assign-dwindle` | Make the focused workspace dwindle until `unassign-columns` or a config reload. Windows already open stay where they are; new ones dwindle. |
+| `unassign-columns` | Clear the layout picked with `assign-columns` or `assign-dwindle`. The windows stay where they are; later window changes follow the workspace's config, then `default_columns`, then `default_layout`. Run `columns` afterwards to apply the default right away. |
 | `center` | Swap the focused window into the center column. Running it again swaps the previous center back. |
 | `rotate [--ccw]` | Rotate windows through the columns by one slot, preserving the layout shape. `--ccw` rotates counter-clockwise. |
 

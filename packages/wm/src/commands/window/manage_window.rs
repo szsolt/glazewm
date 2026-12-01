@@ -9,7 +9,9 @@ use crate::{
   commands::{
     container::{attach_container, set_focused_descendant},
     window::run_window_rules,
-    workspace::{reapply_assigned_columns, workspace_center_window_id},
+    workspace::{
+      reapply_assigned_columns, workspace_center_window_id, DwindleInsert,
+    },
   },
   models::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
@@ -201,11 +203,25 @@ fn create_window(
   let window_state =
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
 
+  // On a dwindle workspace, a new tiling window splits the focused one.
+  let dwindle = match (&target_parent, &window_state) {
+    (None, WindowState::Tiling) => {
+      let workspace = state
+        .focused_container()
+        .and_then(|focused| focused.workspace())
+        .context("No focused workspace.")?;
+
+      DwindleInsert::prepare(&workspace, config)?
+    }
+    _ => None,
+  };
+
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, add as a sibling of the focused container.
-  let (target_parent, target_index) = match target_parent {
-    Some(parent) => (parent, 0),
-    None => insertion_target(&window_state, state)?,
+  let (target_parent, target_index) = match (target_parent, &dwindle) {
+    (Some(parent), _) => (parent, 0),
+    (None, Some(dwindle)) => dwindle.target(),
+    (None, None) => insertion_target(&window_state, state)?,
   };
 
   let target_workspace =
@@ -279,6 +295,11 @@ fn create_window(
     &target_parent,
     Some(target_index),
   )?;
+
+  if let Some(dwindle) = &dwindle {
+    let container: Container = window_container.clone().into();
+    dwindle.finish(&container.as_tiling_container()?);
+  }
 
   // The OS might spawn the window on a different monitor to the target
   // parent, so adjustments might need to be made because of DPI.
