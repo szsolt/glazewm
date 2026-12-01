@@ -268,6 +268,12 @@ A column `spec` is a comma-separated, left-to-right list of columns. Each token 
 - a **number** (`1`, `2`, `3`, …) — a *fixed* stack holding exactly that many windows.
 - `*` — a *flexible* stack that shares out whatever windows the fixed columns don't take, split evenly across all `*` columns.
 
+Any column can take a `:<width>` suffix:
+
+- A bare number on a number or `*` is a **weight** (e.g. `1:2`, `*:0.5`), its share of the leftover width relative to the other weighted columns. Without a suffix, the weight is `1`.
+- A `%` or `px` value sets the width outright (e.g. `*:30%`, `1:400px`). Pixels scale with the monitor's DPI and include the gaps.
+- On `C`, only `%` (10%–99%) or `px` is allowed (e.g. `C:45%`, `C:900px`). This overrides `center`.
+
 Columns fill left-to-right. Say you have six windows open (one focused, five others):
 
 | Spec | Columns | Result |
@@ -279,7 +285,7 @@ Columns fill left-to-right. Say you have six windows open (one focused, five oth
 
 If the fixed columns can't hold every window and there's no `*` to absorb the rest, the extra windows stack onto the last column so none are dropped.
 
-**Column widths.** `center` sets the center column's width as a fraction of the workspace (`0.1`–`0.99`, default `0.6`). The rest of the width is split **equally** among the other columns, no matter how many windows each one stacks — so `C,*,*` at `center: 0.6` gives a 60% center and two 20% columns, while `2,C,*` gives a 60% center with 20% columns either side. Within a column, the stacked windows share its height evenly.
+**Column widths.** The center column is as wide as its `C:<width>`, or else `center` (a fraction of the workspace, `0.1`–`0.99`, default `0.6`). Columns with a `%` or `px` width take theirs next. The rest of the width is split among the other columns **by weight**, no matter how many windows each one stacks. If the set widths add up to more than the workspace, they shrink to fit, the weighted columns get nothing, and a warning is logged. With the default weights, `C,*,*` at `center: 0.6` gives a 60% center and two 20% columns. With weights, `*,C,1:2` gives a 60% center, a 13.3% stack on the left and a 26.7% window on the right — a second big window beside the one you work in. Without a `C`, the weights split the whole width: `*,1:3,1:3,*` gives two 37.5% windows in the middle with 12.5% stacks either side. Within a column, the stacked windows share its height evenly. A manual resize of the center column sticks across window changes until you change the layout or reload the config.
 
 **Per-workspace layout.** A workspace can pin its own layout via the `columns` property, reapplied automatically whenever the workspace is focused or its windows change:
 
@@ -331,9 +337,9 @@ general:
 
 | Command | Description |
 | --- | --- |
-| `columns [<spec>] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Apply a one-shot layout to the focused workspace. Bare `columns` re-asserts the assigned layout; with no assignment it defaults to `*,C,*`. Multiple `--center` values (e.g. `0.7,0.99`) cycle on each invocation. |
-| `assign-columns [<spec>] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Assign a persistent layout to the focused workspace (equivalent to setting `columns` in the config). |
-| `unassign-columns` | Clear the workspace's assigned layout and return to normal tiling. |
+| `columns [<spec>[;<spec>...]] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Apply a one-shot layout to the focused workspace. Bare `columns` re-asserts the assigned layout; with no assignment it defaults to `*,C,*`. A `;` list of specs (e.g. `*,C:70%,*;1:3,C:45%,*`) or multiple `--center` values (e.g. `0.7,0.99`) cycle on each invocation, but not both at once. If the workspace has an assigned layout or a matching `default_columns` rule, that layout comes back on the next window open or close; bind `assign-columns` to keep the layout instead. |
+| `assign-columns [<spec>[;<spec>...]] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Assign a persistent layout to the focused workspace (equivalent to setting `columns` in the config). A list cycles as with `columns`, and the chosen layout is the one assigned. |
+| `unassign-columns` | Clear the workspace's assigned layout. The windows stay where they are; later window changes follow `default_columns`, or normal tiling when no rule matches. Run `columns` afterwards to apply the default right away. |
 | `center` | Swap the focused window into the center column. Running it again swaps the previous center back. |
 | `rotate [--ccw]` | Rotate windows through the columns by one slot, preserving the layout shape. `--ccw` rotates counter-clockwise. |
 

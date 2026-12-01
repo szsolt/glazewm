@@ -463,6 +463,12 @@ pub struct ColumnLayout {
   pub spec: String,
   pub center: f32,
   pub bias: ColumnBias,
+
+  /// Center width from a manual resize. It wins over the spec's own
+  /// `C:<width>` and `center` until the layout changes or the config
+  /// reloads.
+  #[serde(skip)]
+  pub resized_center: Option<f32>,
 }
 
 /// Helper function for the default center width of a column layout.
@@ -493,10 +499,14 @@ impl<'de> Deserialize<'de> for ColumnLayout {
         spec,
         center: default_columns_center(),
         bias: ColumnBias::default(),
+        resized_center: None,
       },
-      Raw::Full { spec, center, bias } => {
-        ColumnLayout { spec, center, bias }
-      }
+      Raw::Full { spec, center, bias } => ColumnLayout {
+        spec,
+        center,
+        bias,
+        resized_center: None,
+      },
     })
   }
 }
@@ -616,6 +626,7 @@ impl<'de> Deserialize<'de> for DefaultColumns {
           spec: raw.spec,
           center: raw.center,
           bias: raw.bias,
+          resized_center: None,
         })
       };
 
