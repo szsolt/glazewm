@@ -224,8 +224,7 @@ fn stack_bar_target(
 /// title of its focused window followed by `(+n)` for the others.
 fn tab_title(child: &Container) -> String {
   let title = focused_window_in(child)
-    .map(|window| window.native_properties().title)
-    .unwrap_or_default();
+    .map_or_else(String::new, |window| window.native_properties().title);
 
   let others = child
     .descendants()

@@ -12,6 +12,7 @@ pub(crate) struct StackBar {
 
 impl StackBar {
   /// Implements [`StackBar::new`].
+  #[allow(clippy::unnecessary_wraps)]
   pub(crate) fn new(_dispatcher: &Dispatcher) -> crate::Result<Self> {
     Ok(Self {
       id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
