@@ -143,7 +143,7 @@ impl Default for GeneralConfig {
   }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct ColumnsBehaviorConfig {
   /// Where a newly opened window goes in a column layout.
@@ -153,20 +153,9 @@ pub struct ColumnsBehaviorConfig {
   /// closes.
   pub focus_after_close: FocusAfterClose,
 
-  /// Whether switching to a workspace re-applies its column layout, which
-  /// re-centers its last focused window. When `false`, the layout is kept
-  /// as it was left.
+  /// Whether switching to a workspace re-applies its column layout around
+  /// its current center. When `false`, the layout is kept as it was left.
   pub reapply_on_focus: bool,
-}
-
-impl Default for ColumnsBehaviorConfig {
-  fn default() -> Self {
-    ColumnsBehaviorConfig {
-      new_window: NewWindowPlacement::default(),
-      focus_after_close: FocusAfterClose::default(),
-      reapply_on_focus: true,
-    }
-  }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

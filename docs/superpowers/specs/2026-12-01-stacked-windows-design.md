@@ -96,7 +96,7 @@ strip at all. They switch between the three styles with a key, like i3's
   right after the focused window, and becomes the active one. This holds in every
   layout:
   - in dwindle, this takes priority over splitting;
-  - in columns, the new window is placed into the stacked column.
+  - in columns, the new window goes wherever the column distribution puts it.
 - **Moving.** `move --direction up/down` reorders windows inside a stack.
   `move left/right` takes the window out of the stack, as it does from a column
   today.
@@ -119,18 +119,16 @@ part of the spec:
   the workspace's stored layout and reapplies it. If the workspace has no stored
   layout yet, the command stores the effective one first, as `assign-columns` would.
   So the change survives the next rebuild.
-- **A stacked column collects the overflow.** This is the user's choice.
-  - Every other column takes exactly its count: fixed columns their number, `C`
-    one window, and plain `*` columns an even share of what's left after the
-    stacked columns are counted at their minimum.
-  - A stacked column takes every window left over after that. With several stacked
-    columns, the leftovers are shared evenly among them.
-  - `*/t` therefore holds all extra windows, and `2/t` holds at least two.
-  - A new window on a columns workspace lands in a stacked column whenever the spec
-    has one, wherever focus was. The center window stays where it is.
-  - The rule lives in the column distribution, `distribute_columns` in
-    `columns/grid.rs`. The new-window rule from the Commands section ("joins the
-    focused stack") does not apply on columns workspaces.
+- **Stacking doesn't change a column's share.** A stacked column gets the same
+  number of windows it would get unstacked: a fixed column its count, a `*` column
+  an even share of the leftovers. So restyling a column never moves windows between
+  columns. (An earlier version made stacked columns collect every leftover window;
+  in use, stacking and unstacking a column pulled windows in and pushed them back
+  out, which felt wrong.)
+  - `C:65%,*/t` still puts every extra window in the stack, as the only `*` column.
+  - The rule lives in `distribute_columns` in `columns/spec.rs`. The new-window rule
+    from the Commands section ("joins the focused stack") does not apply on columns
+    workspaces.
 
 ### The strip (Windows only)
 

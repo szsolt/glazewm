@@ -1954,7 +1954,7 @@ mod tests {
       &config,
     )
     .unwrap();
-    assert_eq!(column_counts(&workspace), vec![1, 1, 3]);
+    assert_eq!(column_counts(&workspace), vec![2, 1, 2]);
 
     let stacked = ColumnGrid::read(&workspace).columns[2]
       .iter()
@@ -1962,7 +1962,7 @@ mod tests {
       .collect::<Vec<_>>();
 
     for (closed, counts) in
-      stacked.iter().take(2).zip([vec![1, 1, 2], vec![1, 1, 1]])
+      stacked.iter().take(2).zip([vec![2, 1, 1], vec![1, 1, 1]])
     {
       let index = ids.iter().position(|id| id == closed).unwrap();
       let center = workspace_center_window_id(&workspace);
@@ -1984,11 +1984,48 @@ mod tests {
     reapply_assigned_columns(&workspace, center, &mut state, &config)
       .unwrap();
 
-    assert_eq!(column_counts(&workspace), vec![1, 1, 2]);
+    assert_eq!(column_counts(&workspace), vec![2, 1, 1]);
     assert_eq!(
       column_styles(&workspace),
       vec![None, None, Some(StackStyle::Tabbed)]
     );
+  }
+
+  /// Re-applying an unchanged layout around its current center leaves
+  /// every window in its slot, with or without a stacked column.
+  #[test]
+  fn reapply_keeps_window_order() {
+    for spec in ["*,C,*", "*/t,C,*", "*/s,C,*", "*/h,C,*/t"] {
+      let (mut state, workspace, _) = setup(8);
+      let config = mock_user_config();
+      assign_columns(
+        &workspace,
+        spec,
+        0.6,
+        &ColumnBias::Right,
+        &mut state,
+        &config,
+      )
+      .unwrap();
+
+      let slots = |workspace: &Workspace| {
+        ColumnGrid::read(workspace)
+          .columns
+          .iter()
+          .map(|column| {
+            column.iter().map(CommonGetters::id).collect::<Vec<_>>()
+          })
+          .collect::<Vec<_>>()
+      };
+      let before = slots(&workspace);
+
+      for _ in 0..3 {
+        let center = workspace_center_window_id(&workspace);
+        reapply_assigned_columns(&workspace, center, &mut state, &config)
+          .unwrap();
+        assert_eq!(slots(&workspace), before, "spec {spec}");
+      }
+    }
   }
 
   /// `stack-style` on a columns workspace restyles the window's column in
@@ -2027,7 +2064,7 @@ mod tests {
     )
     .unwrap());
     assert_eq!(assigned_spec(&workspace), "*,C,*/t");
-    assert_eq!(column_counts(&workspace), vec![1, 1, 2]);
+    assert_eq!(column_counts(&workspace), vec![2, 1, 1]);
     assert_eq!(
       column_styles(&workspace),
       vec![None, None, Some(StackStyle::Tabbed)]
@@ -2042,5 +2079,35 @@ mod tests {
     assert_eq!(assigned_spec(&workspace), "*,C,*/s");
 
     assert!(windows.iter().all(|window| window.workspace().is_some()));
+  }
+
+  /// `stack-style` on a columns workspace refreshes the focused window's
+  /// border, which depends on its stack's style.
+  #[test]
+  fn stack_style_in_columns_refreshes_the_border() {
+    let (mut state, workspace, _) = setup(3);
+    let config = mock_user_config();
+
+    assign_columns(
+      &workspace,
+      "C,*",
+      0.6,
+      &ColumnBias::Left,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    let side = ColumnGrid::read(&workspace).columns[1][0].clone();
+
+    crate::commands::container::set_stack_style(
+      &side,
+      Some(StackStyleArg::Hidden),
+      false,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    assert!(state.pending_sync.needs_focused_effect_update());
   }
 }

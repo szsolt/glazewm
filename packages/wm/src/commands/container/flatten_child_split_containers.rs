@@ -45,14 +45,18 @@ pub fn flatten_child_split_containers(
         .filter_map(|child| child.as_split().cloned())
         .collect::<Vec<_>>();
 
+      // A stack can run the same way as its parent (e.g. a tabbed stack in
+      // a horizontal workspace) but is never redundant.
       for split_child in split_children.iter().filter(|split_child| {
         split_child.tiling_direction() == parent.tiling_direction()
+          && !split_child.is_stack()
       }) {
         // Additionally flatten redundant top-level split containers in
         // the child.
         if split_child.child_count() == 1 {
-          if let Some(split_grandchild) =
-            split_child.children()[0].as_split()
+          if let Some(split_grandchild) = split_child.children()[0]
+            .as_split()
+            .filter(|split_grandchild| !split_grandchild.is_stack())
           {
             flatten_split_container(split_grandchild.clone())?;
           }

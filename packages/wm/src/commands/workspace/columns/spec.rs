@@ -279,10 +279,9 @@ fn center_length(width: ColumnWidth) -> anyhow::Result<LengthValue> {
 /// `center` (present iff `kinds` has a `C`) fills the `C` column; each
 /// fixed column takes its exact count; `*` columns share the leftover
 /// windows evenly, with `bias` deciding which end claims the odd window(s)
-/// when they don't divide evenly. When any column is stacked, the other
-/// columns keep to their minimum (a fixed count, or one window for `*`)
-/// and the stacked columns share the leftover on top of their own
-/// minimum instead. Columns fill left to right, so with too few windows
+/// when they don't divide evenly. A column's stack style doesn't change
+/// its share, so stacking a column never moves windows between columns.
+/// Columns fill left to right, so with too few windows
 /// the right-hand ones come up short. Any windows still unplaced (fixed
 /// counts under-specify the total and nothing shares) are appended to
 /// the last non-center column, so nothing is dropped.
@@ -295,19 +294,11 @@ pub(super) fn distribute_columns<T>(
   rest: Vec<T>,
   bias: &ColumnBias,
 ) -> Vec<Vec<T>> {
-  let any_stacked = kinds.iter().any(|k| k.style().is_some());
   let minimum = |kind: &ColumnKind| match kind {
     ColumnKind::Fixed { count, .. } => *count,
-    ColumnKind::Star { .. } => usize::from(any_stacked),
-    ColumnKind::Center { .. } => 0,
+    ColumnKind::Star { .. } | ColumnKind::Center { .. } => 0,
   };
-  let shares = |kind: &ColumnKind| {
-    if any_stacked {
-      kind.style().is_some()
-    } else {
-      matches!(kind, ColumnKind::Star { .. })
-    }
-  };
+  let shares = |kind: &ColumnKind| matches!(kind, ColumnKind::Star { .. });
 
   let minimum_total = kinds.iter().map(minimum).sum::<usize>();
   let share_count = kinds.iter().filter(|k| shares(k)).count();
@@ -903,24 +894,25 @@ mod tests {
   }
 
   #[test]
-  fn stacked_column_collects_the_leftover() {
-    // `*,C,*/t`: the plain `*` keeps one window and the stacked one takes
-    // everything else.
-    let kinds = parse_columns_spec("*,C,*/t").unwrap();
-    let columns = distribute_columns(
-      &kinds,
-      Some(0),
-      vec![1, 2, 3, 4, 5],
-      &ColumnBias::Left,
-    );
-    assert_eq!(columns, vec![vec![1], vec![0], vec![2, 3, 4, 5]]);
+  fn stacking_a_column_does_not_change_its_share() {
+    // `*,C,*/t` spreads windows exactly like `*,C,*`.
+    for spec in ["*,C,*", "*,C,*/t"] {
+      let kinds = parse_columns_spec(spec).unwrap();
+      let columns = distribute_columns(
+        &kinds,
+        Some(0),
+        vec![1, 2, 3, 4, 5],
+        &ColumnBias::Left,
+      );
+      assert_eq!(columns, vec![vec![1, 2, 3], vec![0], vec![4, 5]]);
+    }
   }
 
   #[test]
   fn stacked_columns_share_the_leftover_by_bias() {
     // Two stacked columns beside a fixed one split seven windows: the
-    // fixed column keeps two, each stacked column one plus an even share
-    // of the other three, and the odd window follows the bias.
+    // fixed column keeps two, the stacked columns share the other five,
+    // and the odd window follows the bias.
     let kinds = parse_columns_spec("*/t,2,*/s").unwrap();
     let left = distribute_columns(
       &kinds,

@@ -274,7 +274,7 @@ Any column can take a `:<width>` suffix:
 - A `%` or `px` value sets the width outright (e.g. `*:30%`, `1:400px`). Pixels scale with the monitor's DPI and include the gaps.
 - On `C`, only `%` (10%–99%) or `px` is allowed (e.g. `C:45%`, `C:900px`). This overrides `center`.
 
-A number or `*` column can also be **stacked** with a `/t` (tabbed), `/s` (stacked) or `/h` (hidden) suffix, written before any width (e.g. `*/t`, `2/s:30%`). A stacked column shows one window at a time (see [Stacking](#config-stacking)). When any column is stacked, the stacked columns collect the windows the others don't take, instead of the `*` columns. `C` can't be stacked.
+A number or `*` column can also be **stacked** with a `/t` (tabbed), `/s` (stacked) or `/h` (hidden) suffix, written before any width (e.g. `*/t`, `2/s:30%`). A stacked column shows one window at a time (see [Stacking](#config-stacking)). Stacking a column doesn't change how many windows it gets, so restyling it never moves windows between columns. `C` can't be stacked.
 
 Columns fill left-to-right. Say you have six windows open (one focused, five others):
 
@@ -350,8 +350,8 @@ general:
     new_window: "center"
     # `last_focused` or `neighbor` (next window in the column, else the nearest column).
     focus_after_close: "last_focused"
-    # `false` keeps a workspace's layout as you left it when switching back.
-    reapply_on_focus: true
+    # `true` re-applies the layout around its current center when switching back.
+    reapply_on_focus: false
 ```
 
 **Commands.** Bind these in the `keybindings` section:

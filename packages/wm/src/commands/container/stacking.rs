@@ -58,11 +58,11 @@ pub fn stack_insert_target(
 /// On a columns workspace this restyles the window's column in the
 /// layout's spec instead (see `set_column_stack_style`).
 ///
-/// The slot is the nearest stack around the window, else the window's
-/// parent split. A window directly under the workspace is first wrapped
-/// in a new split. With `cycle`, the style moves one step along split,
-/// tabbed, stacked, hidden; with neither `style` nor `cycle`, the
-/// configured default style is used.
+/// The slot is the window's parent split, so stacks can nest. A window
+/// directly under the workspace is first wrapped in a new split. With
+/// `cycle`, the style moves one step along split, tabbed, stacked,
+/// hidden; with neither `style` nor `cycle`, the configured default style
+/// is used.
 pub fn set_stack_style(
   window: &TilingWindow,
   style: Option<StackStyleArg>,
@@ -70,17 +70,17 @@ pub fn set_stack_style(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  if set_column_stack_style(window, style, cycle, state, config)? {
-    return Ok(());
+  let workspace = window.workspace().context("No workspace.")?;
+
+  if !set_column_stack_style(window, style, cycle, state, config)? {
+    let split = stack_slot(window, config)?;
+    let new_style =
+      next_stack_style(split.stack_style(), style, cycle, config);
+
+    apply_stack_style(&split, new_style)?;
   }
 
-  let workspace = window.workspace().context("No workspace.")?;
-  let split = stack_slot(window, config)?;
-  let new_style =
-    next_stack_style(split.stack_style(), style, cycle, config);
-
-  apply_stack_style(&split, new_style)?;
-
+  // The border of the focused window depends on its stack's style.
   state
     .pending_sync
     .queue_container_to_redraw(workspace)
@@ -108,17 +108,14 @@ pub fn next_stack_style(
   }
 }
 
-/// The split whose stack style `stack-style` changes for `window`: the
-/// nearest stack around it, else its parent split. A window directly
-/// under the workspace is wrapped in a new split first.
+/// The split whose stack style `stack-style` changes for `window`: its
+/// parent split, like i3's `layout` command, so a split inside a stack can
+/// become a stack of its own. A window directly under the workspace is
+/// wrapped in a new split first.
 fn stack_slot(
   window: &TilingWindow,
   config: &UserConfig,
 ) -> anyhow::Result<SplitContainer> {
-  if let Some((stack, _)) = enclosing_stack(&window.clone().into()) {
-    return Ok(stack);
-  }
-
   let parent = window.parent().context("No parent.")?;
 
   if let Some(split) = parent.as_split() {
@@ -283,7 +280,7 @@ mod tests {
   }
 
   #[test]
-  fn stacking_inside_a_stack_changes_the_outer_stack() {
+  fn stacking_a_split_inside_a_stack_nests_a_stack() {
     let a = TilingWindow::mock().call();
     let b = TilingWindow::mock().call();
     let c = TilingWindow::mock().call();
@@ -313,8 +310,8 @@ mod tests {
     )
     .unwrap();
 
-    assert_eq!(outer.stack_style(), Some(StackStyle::Hidden));
-    assert_eq!(inner.stack_style(), None);
+    assert_eq!(outer.stack_style(), Some(StackStyle::Tabbed));
+    assert_eq!(inner.stack_style(), Some(StackStyle::Hidden));
   }
 
   #[test]
@@ -353,6 +350,34 @@ mod tests {
 
       let order = split.tiling_children().map(|child| child.id());
       assert_eq!(order.collect::<Vec<_>>(), vec![b.id(), a.id(), c.id()]);
+    }
+  }
+
+  #[test]
+  fn a_stack_running_the_same_way_as_its_parent_is_kept() {
+    for style in [StackStyle::Tabbed, StackStyle::Stacked] {
+      let a = TilingWindow::mock().call();
+      let b = TilingWindow::mock().call();
+      let c = TilingWindow::mock().call();
+      let stack = SplitContainer::mock()
+        .tiling_containers(vec![b.clone().into(), c.clone().into()])
+        .call();
+      // A stack wrapped in a redundant split of the same direction.
+      let wrapper = SplitContainer::mock()
+        .tiling_containers(vec![stack.clone().into()])
+        .call();
+      let workspace = Workspace::mock()
+        .tiling_containers(vec![a.clone().into(), wrapper.clone().into()])
+        .call();
+      stack.set_stack_style(Some(style));
+      workspace.set_tiling_direction(stack.tiling_direction());
+      wrapper.set_tiling_direction(stack.tiling_direction());
+
+      flatten_child_split_containers(&workspace.clone().into()).unwrap();
+
+      assert_eq!(b.parent().unwrap(), stack.clone().into());
+      assert_eq!(stack.parent().unwrap(), workspace.clone().into());
+      assert_eq!(stack.stack_style(), Some(style));
     }
   }
 
