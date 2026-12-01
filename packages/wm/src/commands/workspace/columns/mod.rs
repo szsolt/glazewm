@@ -18,8 +18,9 @@ use wm_platform::{Direction, Rect};
 use self::{
   grid::ColumnGrid,
   spec::{
-    clamp_center, column_widths, distribute_columns, next_center_index,
-    parse_columns_spec, rendered_center_width, ColumnKind,
+    center_fraction, clamp_center, column_widths, distribute_columns,
+    laid_out_shape, next_layout_index, parse_columns_spec,
+    split_spec_list, ColumnKind, WidthBasis,
   },
 };
 use crate::{
@@ -40,12 +41,15 @@ use crate::{
 /// focused window; at most one). E.g. `*,C,*` is a center flanked by two
 /// even stacks, `C,*` drops the left band for a narrow monitor, and
 /// `2,1,C,3` is fully explicit. `C` is optional: a spec without one (e.g.
-/// `*,*` or `2,2`) lays the windows into plain equal-width columns with no
-/// wide center — `center` is ignored and no window is privileged.
+/// `*,*` or `2,2`) lays the windows into plain columns with no wide
+/// center — `center` is ignored and no window is privileged.
 ///
-/// The center window fills the `C` column at `center` width (a fraction of
-/// the workspace, clamped to `0.1..=0.99`); the remaining columns split
-/// the rest of the width evenly. Windows are assigned in on-screen order,
+/// The center window fills the `C` column at its `C:<width>` from the
+/// spec, else at `center` width (a fraction of the workspace, clamped to
+/// `0.1..=0.99`). Columns with a `%` or `px` width take it next, and the
+/// rest split what is left by their weights (equally by default). See
+/// A manual resize of the center (`resized_center`) wins over both.
+/// Windows are assigned in on-screen order,
 /// left to right. When `*` columns can't split the leftovers evenly,
 /// `bias` decides which end claims the odd window(s). Any window still
 /// unplaced (fixed counts under-specify the total and there is no `*`) is
@@ -58,16 +62,15 @@ use crate::{
 /// window by position. Passing the current center as `preferred_center`
 /// keeps the layout stable across reapplies that aren't meant to move the
 /// center (e.g. after a side window closes).
-pub fn apply_columns(
+pub fn apply_layout(
   workspace: &Workspace,
-  spec: &str,
-  center: f32,
-  bias: &ColumnBias,
+  layout: &ColumnLayout,
   preferred_center: Option<Uuid>,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  let kinds = parse_columns_spec(spec)?;
+  let kinds = parse_columns_spec(&layout.spec)?;
+  let bias = &layout.bias;
 
   let mut windows = workspace
     .descendants()
@@ -85,42 +88,50 @@ pub fn apply_columns(
     window.to_rect().map_or((0, 0), |rect| (rect.x(), rect.y()))
   });
 
-  let columns = if kinds.iter().any(|k| matches!(k, ColumnKind::Center)) {
-    // Center = the preferred center window if it's still present, else the
-    // focused tiling window, else the middle one by position.
-    let focused_id = focused_window_id(workspace);
+  let columns =
+    if kinds.iter().any(|k| matches!(k, ColumnKind::Center { .. })) {
+      // Center = the preferred center window if it's still present, else
+      // the focused tiling window, else the middle one by position.
+      let focused_id = focused_window_id(workspace);
 
-    let center_index = preferred_center
-      .and_then(|id| windows.iter().position(|window| window.id() == id))
-      .or_else(|| {
-        focused_id.and_then(|id| {
-          windows.iter().position(|window| window.id() == id)
+      let center_index = preferred_center
+        .and_then(|id| windows.iter().position(|window| window.id() == id))
+        .or_else(|| {
+          focused_id.and_then(|id| {
+            windows.iter().position(|window| window.id() == id)
+          })
         })
-      })
-      .unwrap_or(windows.len() / 2);
+        .unwrap_or(windows.len() / 2);
 
-    let center_window = windows[center_index].clone();
+      let center_window = windows[center_index].clone();
 
-    // A different window is taking the center, so the one it phases out
-    // becomes the `center` toggle's swap-back target.
-    remember_outgoing_center(workspace, center_window.id(), state);
+      // A different window is taking the center, so the one it phases out
+      // becomes the `center` toggle's swap-back target.
+      remember_outgoing_center(workspace, center_window.id(), state);
 
-    let rest = windows
-      .iter()
-      .enumerate()
-      .filter(|(index, _)| *index != center_index)
-      .map(|(_, window)| window.clone())
-      .collect::<Vec<_>>();
+      let rest = windows
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != center_index)
+        .map(|(_, window)| window.clone())
+        .collect::<Vec<_>>();
 
-    distribute_columns(&kinds, Some(center_window), rest, bias)
-  } else {
-    // No `C`: every window flows into the equal-width columns in on-screen
-    // order and none is pulled out as a privileged center.
-    distribute_columns(&kinds, None, windows, bias)
-  };
+      distribute_columns(&kinds, Some(center_window), rest, bias)
+    } else {
+      // No `C`: every window flows into the columns in on-screen order and
+      // none is pulled out as a privileged center.
+      distribute_columns(&kinds, None, windows, bias)
+    };
 
-  let widths = column_widths(&kinds, clamp_center(center));
-  let center = kinds.iter().position(|k| matches!(k, ColumnKind::Center));
+  let basis = width_basis(workspace)?;
+  let center_width = layout.resized_center.map_or_else(
+    || center_fraction(&kinds, layout.center, basis),
+    clamp_center,
+  );
+  let widths = column_widths(&kinds, center_width, basis);
+  let center = kinds
+    .iter()
+    .position(|k| matches!(k, ColumnKind::Center { .. }));
 
   ColumnGrid {
     columns,
@@ -143,15 +154,18 @@ pub fn assign_columns(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  let mut workspace_config = workspace.config();
-  workspace_config.columns = Some(ColumnLayout {
+  let layout = ColumnLayout {
     spec: spec.to_string(),
     center,
     bias: bias.clone(),
-  });
+    resized_center: None,
+  };
+
+  let mut workspace_config = workspace.config();
+  workspace_config.columns = Some(layout.clone());
   workspace.set_config(workspace_config);
 
-  apply_columns(workspace, spec, center, bias, None, state, config)
+  apply_layout(workspace, &layout, None, state, config)
 }
 
 /// Clears any column layout assigned to the workspace, so switching to it
@@ -206,8 +220,8 @@ pub fn effective_columns(
 /// across a reapply that shouldn't move the center, such as after a side
 /// window closes.
 ///
-/// The `C` column is sized from the columns' stored `center`, which a
-/// manual resize updates at runtime (see [`store_center_width`]). Reading
+/// The `C` column is sized from the columns' stored width, which a manual
+/// resize overrides at runtime (see [`store_center_width`]). Reading
 /// from the stored template keeps the center width stable across reapplies
 /// (window add/remove, switch-in) instead of drifting with the tree's
 /// transient sizes; config reload restores the spec value by replacing the
@@ -226,15 +240,7 @@ pub fn reapply_assigned_columns(
     return Ok(false);
   };
 
-  apply_columns(
-    workspace,
-    &columns.spec,
-    columns.center,
-    &columns.bias,
-    preferred_center,
-    state,
-    config,
-  )?;
+  apply_layout(workspace, &columns, preferred_center, state, config)?;
 
   Ok(true)
 }
@@ -350,45 +356,84 @@ fn workspace_center_width(workspace: &Workspace) -> Option<f32> {
   grid.center_width()
 }
 
-/// Picks the center width to apply from `candidates`, so one binding can
-/// cycle between widths (e.g. `columns C,* --center 0.7,0.99`).
+/// Picks the column layout to apply next, so one binding can cycle
+/// between layouts. `spec` may be a `;` list of specs (e.g.
+/// `*,C:70%,*;1:3,C:45%,*`) and `centers` a list of center widths (e.g.
+/// `0.7,0.99`), but not both at once.
 ///
-/// Stateless: the workspace's current center width is compared with the
-/// width each candidate lays out to under `spec`, which can differ from
-/// the candidate itself when columns are empty or the value is clamped.
-/// Applies the next distinct width in list order, or the first candidate
-/// when the current width matches none of them.
-pub fn next_center_width(
+/// Stateless: the workspace's current columns (window counts, widths and
+/// center) are compared with what each candidate lays out to, which can
+/// differ from the candidate's own widths when columns are empty or a
+/// width is clamped. Picks the next distinct layout in list order, or the
+/// first one when the current columns match none of them.
+pub fn next_columns_layout(
   workspace: &Workspace,
   spec: &str,
+  centers: &[f32],
   bias: &ColumnBias,
-  candidates: &[f32],
-) -> anyhow::Result<f32> {
-  let kinds = parse_columns_spec(spec)?;
-  let window_count = ColumnGrid::read(workspace).window_count();
+) -> anyhow::Result<ColumnLayout> {
+  let specs = split_spec_list(spec)?;
+  if specs.len() > 1 && centers.len() > 1 {
+    anyhow::bail!(
+      "A `;` list of column specs can't be combined with a list of \
+       `--center` widths; set each center inside its spec (`C:45%`)."
+    );
+  }
 
-  let rendered = candidates
+  let candidates = specs
     .iter()
-    .map(|&center| {
-      rendered_center_width(&kinds, window_count, center, bias)
+    .flat_map(|spec| {
+      centers.iter().map(move |&center| ColumnLayout {
+        spec: (*spec).to_string(),
+        center,
+        bias: bias.clone(),
+        resized_center: None,
+      })
     })
-    .collect::<Option<Vec<_>>>()
-    .unwrap_or_default();
+    .collect::<Vec<_>>();
 
-  let index =
-    next_center_index(&rendered, workspace_center_width(workspace));
+  let grid = ColumnGrid::read(workspace);
+  let basis = width_basis(workspace)?;
+  let shapes = candidates
+    .iter()
+    .map(|layout| {
+      let kinds = parse_columns_spec(&layout.spec)?;
+      let center = center_fraction(&kinds, layout.center, basis);
+      Ok(laid_out_shape(
+        &kinds,
+        grid.window_count(),
+        center,
+        bias,
+        basis,
+      ))
+    })
+    .collect::<anyhow::Result<Vec<_>>>()?;
+
+  let index = next_layout_index(&shapes, grid.shape().as_ref());
 
   candidates
-    .get(index)
-    .copied()
-    .context("No center width candidates.")
+    .into_iter()
+    .nth(index)
+    .context("No column layout candidates.")
+}
+
+/// The workspace width and monitor scale factor that `%` and `px` column
+/// widths resolve against.
+fn width_basis(workspace: &Workspace) -> anyhow::Result<WidthBasis> {
+  let monitor = workspace.monitor().context("No monitor.")?;
+
+  Ok(WidthBasis {
+    width_px: workspace.to_rect()?.width(),
+    scale_factor: monitor.native_properties().scale_factor,
+  })
 }
 
 /// Records the workspace's current center-column width into its assigned
-/// columns, so a manual resize of the center becomes the template width
-/// used by later reapplies (window add/remove, switch-in). Call this after
-/// a user resize; the runtime value lives on the workspace config and is
-/// reset to the spec by config reload or restart.
+/// columns, so a manual resize of the center becomes the width used by
+/// later reapplies (window add/remove, switch-in), even over the spec's
+/// own `C:<width>`. Call this after a user resize; the runtime value lives
+/// on the workspace config and is cleared by assigning a new layout,
+/// config reload or restart.
 ///
 /// A no-op when the workspace has no assigned columns or no laid-out
 /// center column (fewer than two tiling windows).
@@ -402,7 +447,7 @@ pub fn store_center_width(workspace: &Workspace) {
     return;
   };
 
-  columns.center = width;
+  columns.resized_center = Some(width);
   workspace.set_config(config);
 }
 
@@ -694,14 +739,15 @@ pub fn move_window_in_columns(
 #[cfg(test)]
 mod tests {
   use uuid::Uuid;
-  use wm_common::{ColumnBias, ParsedConfig};
+  use wm_common::{ColumnBias, ColumnLayout, ParsedConfig};
   use wm_platform::{Direction, Rect};
 
   use super::{
-    apply_center, apply_columns, apply_rotate, assign_columns,
+    apply_center, apply_layout, apply_rotate, assign_columns,
     column_focus_after_close, effective_columns, focused_window_id,
-    grid::ColumnGrid, move_window_in_columns, reapply_assigned_columns,
-    store_center_width, unassign_columns, workspace_center_window_id,
+    grid::ColumnGrid, move_window_in_columns, next_columns_layout,
+    reapply_assigned_columns, store_center_width, unassign_columns,
+    workspace_center_window_id,
   };
   use crate::{
     commands::{
@@ -798,6 +844,99 @@ mod tests {
     );
     let value: ParsedConfig = serde_yaml::from_str(&yaml).unwrap();
     UserConfig::mock(value)
+  }
+
+  /// Applies a one-shot layout of `spec` at `center` width.
+  fn apply_columns(
+    workspace: &Workspace,
+    spec: &str,
+    center: f32,
+    bias: &ColumnBias,
+    preferred_center: Option<Uuid>,
+    state: &mut WmState,
+    config: &UserConfig,
+  ) -> anyhow::Result<()> {
+    let layout = ColumnLayout {
+      spec: spec.to_string(),
+      center,
+      bias: bias.clone(),
+      resized_center: None,
+    };
+    apply_layout(workspace, &layout, preferred_center, state, config)
+  }
+
+  /// The number of windows in each column, left-to-right.
+  fn column_counts(workspace: &Workspace) -> Vec<usize> {
+    ColumnGrid::read(workspace)
+      .columns
+      .iter()
+      .map(Vec::len)
+      .collect()
+  }
+
+  /// Each press of a `;` spec list applies the next spec, wrapping
+  /// around.
+  #[test]
+  fn spec_list_cycles_on_each_press() {
+    let (mut state, workspace, _windows) = setup(5);
+    let config = mock_user_config();
+    let spec = "*,C:70%,*;1:3,C:45%,*";
+
+    let mut pressed = Vec::new();
+    for _ in 0..4 {
+      let layout =
+        next_columns_layout(&workspace, spec, &[0.6], &ColumnBias::Left)
+          .unwrap();
+      apply_layout(&workspace, &layout, None, &mut state, &config)
+        .unwrap();
+      pressed.push(column_counts(&workspace));
+    }
+
+    assert_eq!(pressed, [[2, 1, 2], [1, 1, 3], [2, 1, 2], [1, 1, 3]]);
+    let center = ColumnGrid::read(&workspace).center_width().unwrap();
+    assert!((center - 0.45).abs() < 1e-3);
+  }
+
+  /// A spec list and a `--center` list can't both cycle.
+  #[test]
+  fn rejects_spec_list_with_center_list() {
+    let (_state, workspace, _windows) = setup(3);
+
+    assert!(next_columns_layout(
+      &workspace,
+      "*,C,*;C,*",
+      &[0.6, 0.7],
+      &ColumnBias::Left,
+    )
+    .is_err());
+  }
+
+  /// A manual resize of the center wins over the spec's own `C:<width>`
+  /// on later reapplies.
+  #[test]
+  fn resize_wins_over_inline_center_width() {
+    let (mut state, workspace, _windows) = setup(3);
+    let config = mock_user_config();
+
+    assign_columns(
+      &workspace,
+      "*,C:70%,*",
+      0.6,
+      &ColumnBias::Left,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    let grid = ColumnGrid::read(&workspace);
+    let center = &grid.columns[grid.center.unwrap()][0];
+    center.set_tiling_size(0.5);
+    store_center_width(&workspace);
+
+    reapply_assigned_columns(&workspace, None, &mut state, &config)
+      .unwrap();
+    let width = ColumnGrid::read(&workspace).center_width().unwrap();
+    assert!((width - 0.5).abs() < 1e-3, "{width}");
   }
 
   /// The window ids in each column, top-to-bottom, left-to-right.
@@ -1442,8 +1581,8 @@ mod tests {
     center.set_tiling_size(0.7);
     store_center_width(&workspace);
 
-    let stored = workspace.config().columns.unwrap().center;
-    assert!((stored - 0.7).abs() < 1e-3);
+    let stored = workspace.config().columns.unwrap().resized_center;
+    assert!((stored.unwrap() - 0.7).abs() < 1e-3);
   }
 
   /// A center narrower than its side columns is still found as the
