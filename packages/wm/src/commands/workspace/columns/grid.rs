@@ -4,6 +4,7 @@
 use uuid::Uuid;
 use wm_common::TilingDirection;
 
+use super::spec::ColumnShape;
 use crate::{
   commands::container::{
     move_container_within_tree, wrap_in_split_container,
@@ -42,8 +43,9 @@ impl ColumnGrid {
   /// of windows — paired with their current widths.
   ///
   /// The center is the column holding the window recorded by the last
-  /// render. Without a recorded window still in the workspace, it falls
-  /// back to a single strictly-widest column, if any.
+  /// render. If that window has left the workspace, it falls back to a
+  /// single strictly-widest column, if any. A workspace whose last render
+  /// had no center has none, since weighted columns can be unequal.
   pub fn read(workspace: &Workspace) -> Self {
     let mut columns: Vec<Vec<TilingWindow>> = Vec::new();
     let mut widths: Vec<f32> = Vec::new();
@@ -69,12 +71,12 @@ impl ColumnGrid {
       }
     }
 
-    let recorded = workspace.center_window_id().and_then(|id| {
+    let center = workspace.center_window_id().and_then(|id| {
       columns
         .iter()
         .position(|column| column.iter().any(|window| window.id() == id))
+        .or_else(|| strictly_widest(&widths))
     });
-    let center = recorded.or_else(|| strictly_widest(&widths));
 
     Self {
       columns,
@@ -86,6 +88,17 @@ impl ColumnGrid {
   /// Total number of tiling windows across all columns.
   pub fn window_count(&self) -> usize {
     self.columns.iter().map(Vec::len).sum()
+  }
+
+  /// The grid's shape (window counts, widths and center), for telling
+  /// which candidate layout it was laid out from.
+  ///
+  /// Returns `None` with fewer than two windows, which are never laid
+  /// out.
+  pub fn shape(&self) -> Option<ColumnShape> {
+    let counts = self.columns.iter().map(Vec::len).collect::<Vec<_>>();
+    (self.window_count() >= 2)
+      .then(|| ColumnShape::new(&counts, &self.widths, self.center))
   }
 
   /// Id of the window in the center column's top slot, if the layout has
@@ -236,7 +249,7 @@ impl ColumnGrid {
 }
 
 /// Index of the single strictly-widest column, if any. Equal-width columns
-/// (a `C`-less layout) have none.
+/// have none.
 fn strictly_widest(widths: &[f32]) -> Option<usize> {
   let max = widths.iter().copied().reduce(f32::max)?;
   let mut widest = widths

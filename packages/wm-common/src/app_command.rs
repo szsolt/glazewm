@@ -368,20 +368,31 @@ pub struct InvokeColumnsCommand {
   /// number is that many windows stacked, `*` claims an even share of
   /// the leftover windows, and `C` is the wide center (focused window; at
   /// most one). E.g. `*,C,*`, `C,*`, or `2,1,C,3`. `C` is optional: a
-  /// spec without one (e.g. `*,*` or `2,2`) makes plain equal-width
-  /// columns with no wide center. Must be space-free.
+  /// spec without one (e.g. `*,*` or `2,2`) makes plain columns with no
+  /// wide center. A number or `*` can take a `:<width>` suffix: a bare
+  /// number is a weight relative to the other weighted columns (e.g.
+  /// `*,1:3,1:3,*`), and `%` or `px` sets the width outright (e.g.
+  /// `1:400px,C,*`). `C` takes only `%` or `px` (e.g. `C:45%`).
+  /// Must be space-free.
+  ///
+  /// A `;`-separated list of specs (e.g. `*,C:70%,*;1:3,C:45%,*`) cycles:
+  /// each invocation applies the next spec in the list, wrapping around.
+  /// It starts from the first spec when the current layout matches none
+  /// of them.
   ///
   /// Omitted (bare `columns`), it re-asserts the workspace's assigned
   /// columns; otherwise it defaults to `*,C,*`.
   pub spec: Option<String>,
 
-  /// Center column width as a fraction of the workspace (0.1..=0.99). The
-  /// remaining width is split equally across the other columns. Defaults
-  /// to `0.6`.
+  /// Center column width as a fraction of the workspace (0.1..=0.99), for
+  /// a spec whose `C` has no width of its own. Columns with a `%` or `px`
+  /// width take theirs next, and the rest split what is left by their
+  /// weights (equally by default). Defaults to `0.6`.
   ///
   /// A comma-separated list (e.g. `0.7,0.99`) cycles: each invocation
   /// applies the next value in the list, wrapping around. It starts from
   /// the first value when the current center width matches none of them.
+  /// Can't be combined with a `;` list of specs.
   #[clap(long, allow_hyphen_values = true, value_delimiter = ',')]
   pub center: Option<Vec<f32>>,
 

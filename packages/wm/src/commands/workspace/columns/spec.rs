@@ -5,49 +5,125 @@
 //! windows.
 
 use wm_common::ColumnBias;
+use wm_platform::{LengthUnit, LengthValue};
+
+/// How wide a non-center column is.
+#[derive(Debug, PartialEq)]
+pub(super) enum ColumnWidth {
+  /// A share of the width left over once the center and the `%`/`px`
+  /// columns take theirs, relative to the other weighted columns.
+  Weight(f32),
+  /// A set width, as a percentage of the workspace or in pixels.
+  Length(LengthValue),
+}
 
 /// One column in a `columns` spec.
 #[derive(Debug, PartialEq)]
 pub(super) enum ColumnKind {
-  /// The wide center column holding the focused window.
-  Center,
-  /// A stack of exactly `n` windows.
-  Fixed(usize),
+  /// The wide center column holding the focused window. `width` is set
+  /// by a `C:<length>` token; without one the layout's `center` applies.
+  Center { width: Option<LengthValue> },
+  /// A stack of exactly `count` windows.
+  Fixed { count: usize, width: ColumnWidth },
   /// A stack claiming an even share of the windows left over after the
   /// fixed columns take theirs.
-  Star,
+  Star { width: ColumnWidth },
+}
+
+/// The workspace width and monitor scale factor that `%` and `px` column
+/// widths resolve against.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WidthBasis {
+  pub width_px: i32,
+  pub scale_factor: f32,
+}
+
+impl WidthBasis {
+  /// The fraction of the workspace that `length` covers. Pixel lengths
+  /// are scaled by the monitor's DPI.
+  #[allow(clippy::cast_precision_loss)]
+  fn fraction(self, length: &LengthValue) -> f32 {
+    match length.unit {
+      LengthUnit::Percentage => length.amount,
+      LengthUnit::Pixel => {
+        length.amount * self.scale_factor / self.width_px.max(1) as f32
+      }
+    }
+  }
+}
+
+/// Splits a `;`-separated list of column specs, e.g.
+/// `*,C:70%,*;1:3,C:45%,*`, into its specs. A spec without `;` is a list
+/// of one.
+///
+/// Errors when the list holds no spec.
+pub(super) fn split_spec_list(spec: &str) -> anyhow::Result<Vec<&str>> {
+  let specs = spec
+    .split(';')
+    .map(str::trim)
+    .filter(|spec| !spec.is_empty())
+    .collect::<Vec<_>>();
+
+  if specs.is_empty() {
+    anyhow::bail!("Column spec `{spec}` is empty.");
+  }
+
+  Ok(specs)
 }
 
 /// Parses a comma-separated column `spec` into an ordered list of column
 /// kinds, left-to-right. A number token is that many stacked windows, `*`
 /// is a leftover-sharing stack, and `C` is the wide center.
 ///
-/// Errors on an unrecognised token, a zero fixed count, or a spec with
-/// more than one `C`. A `C` is optional: a spec without one lays the
-/// windows out as plain equal-width columns with no wide center.
+/// Any token may take a `:<width>` suffix. On a number or `*` it is a
+/// weight (`1:3`), a percentage (`*:30%`) or pixels (`1:400px`). On `C`
+/// it must be a percentage between 10% and 99% or pixels (`C:45%`).
+///
+/// Errors on an unrecognised token, a zero fixed count, a width that is
+/// not a positive number, a bare weight on `C`, a spec with more than one
+/// `C`, or a `;` spec list. A `C` is optional: a spec without one lays
+/// the windows out as plain columns with no wide center.
 pub(super) fn parse_columns_spec(
   spec: &str,
 ) -> anyhow::Result<Vec<ColumnKind>> {
+  if spec.contains(';') {
+    anyhow::bail!(
+      "Column spec `{spec}` is a `;` list, which only the `columns` and \
+       `assign-columns` commands accept."
+    );
+  }
+
   let mut kinds = Vec::new();
   for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-    if token.eq_ignore_ascii_case("c") {
-      kinds.push(ColumnKind::Center);
-    } else if token == "*" {
-      kinds.push(ColumnKind::Star);
+    let (base, width) = match token.split_once(':') {
+      Some((base, width)) => (base, Some(parse_width(width)?)),
+      None => (token, None),
+    };
+
+    if base.eq_ignore_ascii_case("c") {
+      kinds.push(ColumnKind::Center {
+        width: width.map(center_length).transpose()?,
+      });
+      continue;
+    }
+
+    let width = width.unwrap_or(ColumnWidth::Weight(1.0));
+    if base == "*" {
+      kinds.push(ColumnKind::Star { width });
     } else {
-      let count = token.parse::<usize>().map_err(|_| {
+      let count = base.parse::<usize>().map_err(|_| {
         anyhow::anyhow!("Column `{token}` must be a number, `*`, or `C`.")
       })?;
       if count == 0 {
         anyhow::bail!("Column count must be at least 1.");
       }
-      kinds.push(ColumnKind::Fixed(count));
+      kinds.push(ColumnKind::Fixed { count, width });
     }
   }
 
   if kinds
     .iter()
-    .filter(|k| matches!(k, ColumnKind::Center))
+    .filter(|k| matches!(k, ColumnKind::Center { .. }))
     .count()
     > 1
   {
@@ -55,6 +131,61 @@ pub(super) fn parse_columns_spec(
   }
 
   Ok(kinds)
+}
+
+/// Parses a column width: a bare number is a weight, a `%` suffix is a
+/// percentage of the workspace (at most 100%) and a `px` suffix is
+/// pixels. The number must be finite and above zero.
+fn parse_width(width: &str) -> anyhow::Result<ColumnWidth> {
+  let (number, unit) = if let Some(number) = width.strip_suffix('%') {
+    (number, Some(LengthUnit::Percentage))
+  } else if let Some(number) = width.strip_suffix("px") {
+    (number, Some(LengthUnit::Pixel))
+  } else {
+    (width, None)
+  };
+
+  let amount = number
+    .trim()
+    .parse::<f32>()
+    .ok()
+    .filter(|amount| amount.is_finite() && *amount > 0.0)
+    .ok_or_else(|| {
+      anyhow::anyhow!("Column width `{width}` must be a positive number.")
+    })?;
+
+  Ok(match unit {
+    None => ColumnWidth::Weight(amount),
+    Some(LengthUnit::Percentage) => {
+      if amount > 100.0 {
+        anyhow::bail!("Column width `{width}` must be at most 100%.");
+      }
+      ColumnWidth::Length(LengthValue {
+        amount: amount / 100.0,
+        unit: LengthUnit::Percentage,
+      })
+    }
+    Some(unit @ LengthUnit::Pixel) => {
+      ColumnWidth::Length(LengthValue { amount, unit })
+    }
+  })
+}
+
+/// Checks a `C:<width>` suffix: the center takes a percentage between
+/// 10% and 99%, or pixels, but not a weight.
+fn center_length(width: ColumnWidth) -> anyhow::Result<LengthValue> {
+  match width {
+    ColumnWidth::Weight(_) => anyhow::bail!(
+      "The center width needs a unit, e.g. `C:45%` or `C:900px`."
+    ),
+    ColumnWidth::Length(length)
+      if length.unit == LengthUnit::Percentage
+        && !(0.1..=0.99).contains(&length.amount) =>
+    {
+      anyhow::bail!("The center width must be between 10% and 99%.")
+    }
+    ColumnWidth::Length(length) => Ok(length),
+  }
 }
 
 /// Distributes `center` and the `rest` of the windows into columns per the
@@ -79,13 +210,13 @@ pub(super) fn distribute_columns<T>(
   let fixed_total = kinds
     .iter()
     .map(|k| match k {
-      ColumnKind::Fixed(n) => *n,
+      ColumnKind::Fixed { count, .. } => *count,
       _ => 0,
     })
     .sum::<usize>();
   let star_count = kinds
     .iter()
-    .filter(|k| matches!(k, ColumnKind::Star))
+    .filter(|k| matches!(k, ColumnKind::Star { .. }))
     .count();
   let leftover = rest.len().saturating_sub(fixed_total);
   let star_base = leftover.checked_div(star_count).unwrap_or(0);
@@ -96,13 +227,13 @@ pub(super) fn distribute_columns<T>(
   let mut columns = Vec::with_capacity(kinds.len());
   for kind in kinds {
     match kind {
-      ColumnKind::Center => columns.push(vec![center
+      ColumnKind::Center { .. } => columns.push(vec![center
         .take()
         .expect("a `C` column requires a center window")]),
-      ColumnKind::Fixed(n) => {
-        columns.push(rest_iter.by_ref().take(*n).collect());
+      ColumnKind::Fixed { count, .. } => {
+        columns.push(rest_iter.by_ref().take(*count).collect());
       }
-      ColumnKind::Star => {
+      ColumnKind::Star { .. } => {
         // The odd leftover windows go to the first `star_extra` stars for
         // a left bias, or the last `star_extra` stars for a right bias.
         let gets_extra = match bias {
@@ -120,7 +251,7 @@ pub(super) fn distribute_columns<T>(
   if !remaining.is_empty() {
     let target = kinds
       .iter()
-      .rposition(|k| !matches!(k, ColumnKind::Center))
+      .rposition(|k| !matches!(k, ColumnKind::Center { .. }))
       .unwrap_or(0);
     columns[target].extend(remaining);
   }
@@ -128,37 +259,79 @@ pub(super) fn distribute_columns<T>(
   columns
 }
 
-/// The width fraction of each column: the center takes `center_fraction`
-/// and the remaining width is divided evenly across the non-center
-/// columns. With no center column, `center_fraction` is ignored and every
-/// column takes an equal `1/n` share.
-#[allow(clippy::cast_precision_loss)]
+/// The center width a layout uses: the spec's own `C:<width>` when it
+/// has one, otherwise `fallback` (the layout's `center`), clamped to the
+/// range the layout supports.
+pub(super) fn center_fraction(
+  kinds: &[ColumnKind],
+  fallback: f32,
+  basis: WidthBasis,
+) -> f32 {
+  let inline = kinds.iter().find_map(|kind| match kind {
+    ColumnKind::Center { width } => width.as_ref(),
+    _ => None,
+  });
+
+  clamp_center(inline.map_or(fallback, |width| basis.fraction(width)))
+}
+
+/// The width fraction of each column.
+///
+/// The center takes `center` and each `%`/`px` column takes its set
+/// width; the weighted columns then split what is left in proportion to
+/// their weights. When the set widths add up to more than the workspace,
+/// they shrink proportionally to fit and the weighted columns get
+/// nothing.
 pub(super) fn column_widths(
   kinds: &[ColumnKind],
-  center_fraction: f32,
+  center: f32,
+  basis: WidthBasis,
 ) -> Vec<f32> {
-  let has_center = kinds.iter().any(|k| matches!(k, ColumnKind::Center));
-  if !has_center {
-    let share = if kinds.is_empty() {
-      0.0
-    } else {
-      1.0 / kinds.len() as f32
-    };
-    return vec![share; kinds.len()];
-  }
-
-  let non_center = kinds.len().saturating_sub(1);
-  let side = if non_center > 0 {
-    (1.0 - center_fraction) / non_center as f32
-  } else {
-    0.0
+  let set_width = |kind: &ColumnKind| match kind {
+    ColumnKind::Center { .. } => Some(center),
+    ColumnKind::Fixed {
+      width: ColumnWidth::Length(length),
+      ..
+    }
+    | ColumnKind::Star {
+      width: ColumnWidth::Length(length),
+    } => Some(basis.fraction(length)),
+    _ => None,
   };
+  let weight = |kind: &ColumnKind| match kind {
+    ColumnKind::Fixed {
+      width: ColumnWidth::Weight(weight),
+      ..
+    }
+    | ColumnKind::Star {
+      width: ColumnWidth::Weight(weight),
+    } => *weight,
+    _ => 0.0,
+  };
+
+  let set_total = kinds.iter().filter_map(set_width).sum::<f32>();
+  let shrink = if set_total > 1.0 {
+    tracing::warn!(
+      "Column widths add up to {:.0}% of the workspace, so they shrink \
+       to fit and weighted columns get no width.",
+      set_total * 100.0
+    );
+    1.0 / set_total
+  } else {
+    1.0
+  };
+
+  let remainder = (1.0 - set_total).max(0.0);
+  let total_weight = kinds.iter().map(weight).sum::<f32>();
 
   kinds
     .iter()
-    .map(|kind| match kind {
-      ColumnKind::Center => center_fraction,
-      _ => side,
+    .map(|kind| match set_width(kind) {
+      Some(width) => width * shrink,
+      None if total_weight > 0.0 => {
+        remainder * weight(kind) / total_weight
+      }
+      None => 0.0,
     })
     .collect()
 }
@@ -168,151 +341,274 @@ pub(super) fn clamp_center(center: f32) -> f32 {
   center.clamp(0.1, 0.99)
 }
 
-/// Width fraction the center column ends up with once laid out: its
-/// `column_widths` share after `ColumnGrid::render` drops the empty
-/// columns and renormalises the rest.
+/// Laid-out widths closer than this count as the same width.
+const WIDTH_TOLERANCE: f32 = 1e-3;
+
+/// The shape of a laid-out workspace: how many windows each column holds,
+/// each column's width, and which column is the center. Empty columns
+/// are left out and the widths renormalised, as `ColumnGrid::render` lays
+/// them out.
+#[derive(Clone, Debug)]
+pub(super) struct ColumnShape {
+  counts: Vec<usize>,
+  widths: Vec<f32>,
+  center: Option<usize>,
+}
+
+impl ColumnShape {
+  /// Builds the shape from per-column window `counts` and `widths`, with
+  /// `center` indexing into them. Empty columns are dropped.
+  pub fn new(
+    counts: &[usize],
+    widths: &[f32],
+    center: Option<usize>,
+  ) -> Self {
+    let kept = counts
+      .iter()
+      .zip(widths)
+      .enumerate()
+      .filter(|(_, (&count, _))| count > 0)
+      .collect::<Vec<_>>();
+
+    let total = kept
+      .iter()
+      .map(|(_, (_, &width))| width)
+      .sum::<f32>()
+      .max(f32::EPSILON);
+
+    Self {
+      counts: kept.iter().map(|(_, (&count, _))| count).collect(),
+      widths: kept.iter().map(|(_, (_, &width))| width / total).collect(),
+      center: center
+        .and_then(|center| kept.iter().position(|(i, _)| *i == center)),
+    }
+  }
+
+  /// Whether `other` lays out the same columns, window counts and center,
+  /// with widths within `WIDTH_TOLERANCE`.
+  pub fn matches(&self, other: &Self) -> bool {
+    self.counts == other.counts
+      && self.center == other.center
+      && self
+        .widths
+        .iter()
+        .zip(&other.widths)
+        .all(|(a, b)| (a - b).abs() < WIDTH_TOLERANCE)
+  }
+}
+
+/// The shape `kinds` lays out for `window_count` windows with the center
+/// at `center` width.
 ///
-/// Returns `None` when `kinds` has no `C` or there are fewer than two
-/// windows, since no center is laid out then.
-pub(super) fn rendered_center_width(
+/// Returns `None` for fewer than two windows, which are never laid out.
+pub(super) fn laid_out_shape(
   kinds: &[ColumnKind],
   window_count: usize,
   center: f32,
   bias: &ColumnBias,
-) -> Option<f32> {
-  let center_index =
-    kinds.iter().position(|k| matches!(k, ColumnKind::Center))?;
-
+  basis: WidthBasis,
+) -> Option<ColumnShape> {
   if window_count < 2 {
     return None;
   }
 
-  let columns =
-    distribute_columns(kinds, Some(()), vec![(); window_count - 1], bias);
-  let widths = column_widths(kinds, clamp_center(center));
-
-  let total = columns
+  let center_index = kinds
     .iter()
-    .zip(&widths)
-    .filter(|(column, _)| !column.is_empty())
-    .map(|(_, width)| width)
-    .sum::<f32>();
+    .position(|k| matches!(k, ColumnKind::Center { .. }));
 
-  Some(widths.get(center_index)? / total.max(f32::EPSILON))
+  let rest = window_count - usize::from(center_index.is_some());
+  let counts = distribute_columns(
+    kinds,
+    center_index.map(|_| ()),
+    vec![(); rest],
+    bias,
+  )
+  .iter()
+  .map(Vec::len)
+  .collect::<Vec<_>>();
+
+  Some(ColumnShape::new(
+    &counts,
+    &column_widths(kinds, center, basis),
+    center_index,
+  ))
 }
 
-/// Laid-out widths closer than this count as the same width.
-const WIDTH_TOLERANCE: f32 = 1e-3;
-
-/// Index of the center-width candidate to apply next, so repeated calls
-/// cycle through every distinct laid-out width in list order.
+/// Index of the candidate layout to apply next, so repeated calls cycle
+/// through every distinct layout in list order.
 ///
-/// `rendered` holds each candidate's laid-out width. The cycle continues
-/// after the candidate matching `current`, skipping candidates that lay
-/// out to that same width. Starts at the first candidate when `current`
-/// is `None` or matches none of them (e.g. another layout or a manual
-/// resize).
-pub(super) fn next_center_index(
-  rendered: &[f32],
-  current: Option<f32>,
+/// The cycle continues after the candidate matching `current`, skipping
+/// candidates that lay out the same as it. Starts at the first candidate
+/// when `current` is `None` or matches none of them (e.g. another layout
+/// or a manual resize). A candidate that lays out nothing (`None`)
+/// matches nothing.
+pub(super) fn next_layout_index(
+  candidates: &[Option<ColumnShape>],
+  current: Option<&ColumnShape>,
 ) -> usize {
   let Some(current) = current else {
     return 0;
   };
 
-  let differs = |width: f32| (width - current).abs() >= WIDTH_TOLERANCE;
+  let same = |index: usize| {
+    candidates[index]
+      .as_ref()
+      .is_some_and(|shape| shape.matches(current))
+  };
 
-  let Some(matched) = rendered.iter().position(|&width| !differs(width))
+  let Some(matched) = (0..candidates.len()).find(|&index| same(index))
   else {
     return 0;
   };
 
-  (1..=rendered.len())
-    .map(|step| (matched + step) % rendered.len())
-    .find(|&index| differs(rendered[index]))
+  (1..=candidates.len())
+    .map(|step| (matched + step) % candidates.len())
+    .find(|&index| !same(index))
     .unwrap_or(matched)
 }
 
 #[cfg(test)]
 mod tests {
   use wm_common::ColumnBias;
+  use wm_platform::{LengthUnit, LengthValue};
 
   use super::{
-    column_widths, distribute_columns, next_center_index,
-    parse_columns_spec, rendered_center_width, ColumnKind,
+    center_fraction, column_widths, distribute_columns, laid_out_shape,
+    next_layout_index, parse_columns_spec, split_spec_list, ColumnKind,
+    ColumnShape, ColumnWidth, WidthBasis,
   };
 
-  /// Presses a cycling binding `presses` times from no laid-out center,
-  /// returning the width applied by each press.
-  fn press(rendered: &[f32], presses: usize) -> Vec<f32> {
-    let mut current = None;
-    (0..presses)
-      .map(|_| {
-        let width = rendered[next_center_index(rendered, current)];
-        current = Some(width);
-        width
+  /// A 1000 px wide workspace at 100% scale.
+  const BASIS: WidthBasis = WidthBasis {
+    width_px: 1000,
+    scale_factor: 1.0,
+  };
+
+  fn star(weight: f32) -> ColumnKind {
+    ColumnKind::Star {
+      width: ColumnWidth::Weight(weight),
+    }
+  }
+
+  fn fixed(count: usize, weight: f32) -> ColumnKind {
+    ColumnKind::Fixed {
+      count,
+      width: ColumnWidth::Weight(weight),
+    }
+  }
+
+  fn center() -> ColumnKind {
+    ColumnKind::Center { width: None }
+  }
+
+  fn widths(spec: &str, center: f32, basis: WidthBasis) -> Vec<f32> {
+    let kinds = parse_columns_spec(spec).unwrap();
+    column_widths(&kinds, center_fraction(&kinds, center, basis), basis)
+  }
+
+  fn assert_widths(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (a, e) in actual.iter().zip(expected) {
+      assert!((a - e).abs() < 1e-5, "{actual:?} != {expected:?}");
+    }
+  }
+
+  /// Laid-out shape of each `(spec, center)` candidate.
+  fn shapes(
+    candidates: &[(&str, f32)],
+    window_count: usize,
+    bias: &ColumnBias,
+  ) -> Vec<Option<ColumnShape>> {
+    candidates
+      .iter()
+      .map(|&(spec, center)| {
+        let kinds = parse_columns_spec(spec).unwrap();
+        let center = center_fraction(&kinds, center, BASIS);
+        laid_out_shape(&kinds, window_count, center, bias, BASIS)
       })
       .collect()
   }
 
-  /// Laid-out widths for `candidates` under `spec`.
-  fn rendered(
-    spec: &str,
-    window_count: usize,
-    candidates: &[f32],
-    bias: &ColumnBias,
-  ) -> Vec<f32> {
-    let kinds = parse_columns_spec(spec).unwrap();
-    candidates
-      .iter()
-      .map(|&c| rendered_center_width(&kinds, window_count, c, bias))
-      .map(Option::unwrap)
+  /// Presses a cycling binding `presses` times from no laid-out columns,
+  /// returning the candidate index applied by each press.
+  fn press(
+    candidates: &[Option<ColumnShape>],
+    presses: usize,
+  ) -> Vec<usize> {
+    let mut current = None;
+    (0..presses)
+      .map(|_| {
+        let index = next_layout_index(candidates, current.as_ref());
+        current.clone_from(&candidates[index]);
+        index
+      })
       .collect()
   }
 
   #[test]
-  fn rendered_width_renormalises_empty_columns() {
+  fn shape_renormalises_empty_columns() {
     let left = ColumnBias::Left;
 
-    // One side column is empty, so the center gets 0.6 of 0.8.
-    assert!((rendered("*,C,*", 2, &[0.6], &left)[0] - 0.75).abs() < 1e-5);
-    assert!((rendered("*,C,*", 3, &[0.6], &left)[0] - 0.6).abs() < 1e-5);
+    // The right column is empty, so the center gets 0.6 of 0.8.
+    let shape = shapes(&[("*,C,*", 0.6)], 2, &left)[0].clone().unwrap();
+    assert_widths(&shape.widths, &[0.25, 0.75]);
+    assert_eq!(shape.counts, [1, 1]);
+    assert_eq!(shape.center, Some(1));
 
-    let kinds = parse_columns_spec("*,C,*").unwrap();
-    assert_eq!(rendered_center_width(&kinds, 1, 0.6, &left), None);
-    let no_center = parse_columns_spec("*,*").unwrap();
-    assert_eq!(rendered_center_width(&no_center, 4, 0.6, &left), None);
+    assert!(shapes(&[("*,C,*", 0.6)], 1, &left)[0].is_none());
   }
 
   /// Regression: `0.6` lays out as `0.75` here, which a raw-value
   /// comparison takes for `0.7`, so the binding never leaves `0.6`.
   #[test]
   fn cycles_renormalised_widths() {
-    let widths = rendered("*,C,*", 2, &[0.6, 0.7], &ColumnBias::Left);
-    let pressed = press(&widths, 4);
-    assert_eq!(pressed, [widths[0], widths[1], widths[0], widths[1]]);
+    let candidates =
+      shapes(&[("*,C,*", 0.6), ("*,C,*", 0.7)], 2, &ColumnBias::Left);
+    assert_eq!(press(&candidates, 4), [0, 1, 0, 1]);
   }
 
   /// Regression: `1.5` clamps to `0.99`, which a raw-value comparison
   /// takes for `0.7`, so the binding stays on `0.99`.
   #[test]
   fn cycles_clamped_widths() {
-    let widths = rendered("C,*", 2, &[0.7, 1.5], &ColumnBias::Left);
-    assert_eq!(press(&widths, 3), [widths[0], widths[1], widths[0]]);
+    let candidates =
+      shapes(&[("C,*", 0.7), ("C,*", 1.5)], 2, &ColumnBias::Left);
+    assert_eq!(press(&candidates, 3), [0, 1, 0]);
   }
 
   #[test]
-  fn starts_at_first_on_unmatched_width() {
-    assert_eq!(next_center_index(&[0.7, 0.99], Some(0.5)), 0);
-    assert_eq!(next_center_index(&[0.7, 0.99], None), 0);
-    assert_eq!(next_center_index(&[], Some(0.5)), 0);
+  fn cycles_spec_list() {
+    let candidates = shapes(
+      &[("*,C:70%,*", 0.6), ("1:3,C:45%,*", 0.6)],
+      5,
+      &ColumnBias::Left,
+    );
+    assert_eq!(press(&candidates, 4), [0, 1, 0, 1]);
+  }
+
+  /// Specs with the same widths and window counts but a different center
+  /// column are different layouts.
+  #[test]
+  fn center_position_tells_layouts_apart() {
+    let candidates =
+      shapes(&[("1,C:50%", 0.6), ("C:50%,1", 0.6)], 2, &ColumnBias::Left);
+    assert_eq!(press(&candidates, 3), [0, 1, 0]);
+  }
+
+  #[test]
+  fn starts_at_first_on_unmatched_layout() {
+    let candidates =
+      shapes(&[("C,*", 0.7), ("C,*", 0.99)], 3, &ColumnBias::Left);
+    let other = shapes(&[("C,*", 0.5)], 3, &ColumnBias::Left);
+    assert_eq!(next_layout_index(&candidates, other[0].as_ref()), 0);
+    assert_eq!(next_layout_index(&candidates, None), 0);
+    assert_eq!(next_layout_index(&[], other[0].as_ref()), 0);
   }
 
   /// For every spec, window count and candidate list, `n` presses visit
-  /// each of the `n` distinct laid-out widths once, in list order, then
-  /// repeat.
+  /// each of the `n` distinct layouts once, in list order, then repeat.
   #[test]
-  fn cycle_visits_every_distinct_width() {
+  fn cycle_visits_every_distinct_layout() {
     let specs = ["*,C,*", "C,*", "*,C", "2,C,*", "1,C,2", "*,*,C,*,*"];
     let lists: [&[f32]; 6] = [
       &[0.7, 0.99],
@@ -327,26 +623,27 @@ mod tests {
       for bias in [ColumnBias::Left, ColumnBias::Right] {
         for window_count in 2..=8 {
           for list in lists {
-            let widths = rendered(spec, window_count, list, &bias);
+            let candidates = list
+              .iter()
+              .map(|&center| (spec, center))
+              .collect::<Vec<_>>();
+            let candidates = shapes(&candidates, window_count, &bias);
 
-            let mut distinct = Vec::<f32>::new();
-            for &width in &widths {
-              if distinct.iter().all(|d| (d - width).abs() >= 1e-3) {
-                distinct.push(width);
+            let mut distinct = Vec::<usize>::new();
+            for (index, shape) in candidates.iter().enumerate() {
+              let shape = shape.as_ref().unwrap();
+              if distinct
+                .iter()
+                .all(|&d| !candidates[d].as_ref().unwrap().matches(shape))
+              {
+                distinct.push(index);
               }
             }
 
             let n = distinct.len();
-            let pressed = press(&widths, 2 * n);
+            let pressed = press(&candidates, 2 * n);
             let case = format!("{spec} {bias:?} {window_count} {list:?}");
-
-            for (i, width) in pressed[..n].iter().enumerate() {
-              assert!(
-                (width - distinct[i]).abs() < 1e-3,
-                "{case}: press {i} gave {width}, want {}",
-                distinct[i]
-              );
-            }
+            assert_eq!(pressed[..n], distinct[..], "{case}");
             assert_eq!(pressed[..n], pressed[n..], "{case}: not periodic");
           }
         }
@@ -355,10 +652,85 @@ mod tests {
   }
 
   #[test]
+  fn splits_spec_lists() {
+    assert_eq!(
+      split_spec_list("*,C:70%,* ; 1:3,C:45%,*;").unwrap(),
+      ["*,C:70%,*", "1:3,C:45%,*"]
+    );
+    assert_eq!(split_spec_list("*,C,*").unwrap(), ["*,C,*"]);
+    assert!(split_spec_list(" ; ").is_err());
+    // A list is only valid where one spec gets picked from it.
+    assert!(parse_columns_spec("*,C;C,*").is_err());
+  }
+
+  #[test]
+  fn parses_lengths() {
+    assert_eq!(
+      parse_columns_spec("1:400px,C:45%,*:30%").unwrap(),
+      vec![
+        ColumnKind::Fixed {
+          count: 1,
+          width: ColumnWidth::Length(LengthValue {
+            amount: 400.0,
+            unit: LengthUnit::Pixel,
+          }),
+        },
+        ColumnKind::Center {
+          width: Some(LengthValue {
+            amount: 0.45,
+            unit: LengthUnit::Percentage,
+          }),
+        },
+        ColumnKind::Star {
+          width: ColumnWidth::Length(LengthValue {
+            amount: 0.3,
+            unit: LengthUnit::Percentage,
+          }),
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn inline_center_width_beats_fallback() {
+    assert_widths(&widths("*,C:70%,*", 0.6, BASIS), &[0.15, 0.7, 0.15]);
+    assert_widths(&widths("*,C:900px,*", 0.6, BASIS), &[0.05, 0.9, 0.05]);
+    // Without one, the fallback (the layout's `center`) applies.
+    assert_widths(&widths("*,C,*", 0.6, BASIS), &[0.2, 0.6, 0.2]);
+  }
+
+  #[test]
+  fn lengths_take_width_before_weights() {
+    // 30% and 200 px are set; the weights split the other 50% 1:3.
+    assert_widths(
+      &widths("*:30%,1:3,1:200px,*", 0.6, BASIS),
+      &[0.3, 0.375, 0.2, 0.125],
+    );
+    // Pixels scale with the monitor's DPI.
+    let hidpi = WidthBasis {
+      width_px: 1000,
+      scale_factor: 2.0,
+    };
+    assert_widths(
+      &widths("1:200px,C:50%,*", 0.6, hidpi),
+      &[0.4, 0.5, 0.1],
+    );
+  }
+
+  #[test]
+  fn overflowing_lengths_shrink_to_fit() {
+    // 60% + 60% + 30% = 150%: each shrinks by 1/1.5 and `*` gets nothing.
+    assert_widths(
+      &widths("1:60%,C:60%,1:30%,*", 0.6, BASIS),
+      &[0.4, 0.4, 0.2, 0.0],
+    );
+  }
+
+  #[test]
   fn parses_star_center_star() {
     assert_eq!(
       parse_columns_spec("*,C,*").unwrap(),
-      vec![ColumnKind::Star, ColumnKind::Center, ColumnKind::Star]
+      vec![star(1.0), center(), star(1.0)]
     );
   }
 
@@ -366,12 +738,7 @@ mod tests {
   fn parses_explicit_and_lowercase_center() {
     assert_eq!(
       parse_columns_spec("2,1,c,3").unwrap(),
-      vec![
-        ColumnKind::Fixed(2),
-        ColumnKind::Fixed(1),
-        ColumnKind::Center,
-        ColumnKind::Fixed(3),
-      ]
+      vec![fixed(2, 1.0), fixed(1, 1.0), center(), fixed(3, 1.0),]
     );
   }
 
@@ -383,6 +750,43 @@ mod tests {
     assert!(parse_columns_spec("0,C").is_err());
     // Unparseable token.
     assert!(parse_columns_spec("x,C").is_err());
+    // A bare weight on the center, or a center outside 10%..=99%.
+    assert!(parse_columns_spec("*,C:2").is_err());
+    assert!(parse_columns_spec("*,C:5%").is_err());
+    assert!(parse_columns_spec("*,C:100%").is_err());
+    // A width that isn't a positive number, or over 100%.
+    assert!(parse_columns_spec("1:0px,C").is_err());
+    assert!(parse_columns_spec("1:101%,C").is_err());
+    assert!(parse_columns_spec("1:-5%,C").is_err());
+    assert!(parse_columns_spec("1:%,C").is_err());
+    assert!(parse_columns_spec("1:0,C").is_err());
+    assert!(parse_columns_spec("1:-1,C").is_err());
+    assert!(parse_columns_spec("1:x,C").is_err());
+    assert!(parse_columns_spec("1:inf,C").is_err());
+    assert!(parse_columns_spec("1:,C").is_err());
+  }
+
+  #[test]
+  fn parses_weights() {
+    assert_eq!(
+      parse_columns_spec("*:0.5,C,1:3").unwrap(),
+      vec![star(0.5), center(), fixed(1, 3.0)]
+    );
+  }
+
+  #[test]
+  fn widths_follow_weights_beside_center() {
+    // The center keeps 0.6; the other 0.4 splits 1:3 between the sides.
+    assert_widths(&widths("*,C,1:3", 0.6, BASIS), &[0.1, 0.6, 0.3]);
+  }
+
+  #[test]
+  fn widths_follow_weights_without_center() {
+    // Two big middle columns with small stacks either side.
+    assert_widths(
+      &widths("*,1:3,1:3,*", 0.6, BASIS),
+      &[0.125, 0.375, 0.375, 0.125],
+    );
   }
 
   #[test]
@@ -390,11 +794,11 @@ mod tests {
     // A center is optional: no `C` yields plain equal-width columns.
     assert_eq!(
       parse_columns_spec("*,*").unwrap(),
-      vec![ColumnKind::Star, ColumnKind::Star]
+      vec![star(1.0), star(1.0)]
     );
     assert_eq!(
       parse_columns_spec("2,2").unwrap(),
-      vec![ColumnKind::Fixed(2), ColumnKind::Fixed(2)]
+      vec![fixed(2, 1.0), fixed(2, 1.0)]
     );
   }
 
@@ -402,13 +806,8 @@ mod tests {
   fn widths_are_equal_without_center() {
     // Without a `C`, every column takes an equal share and `center` is
     // ignored — the widths sum to 1 across `n` columns.
-    let kinds = parse_columns_spec("*,*,*").unwrap();
-    let widths = column_widths(&kinds, 0.6);
-
-    assert_eq!(widths.len(), 3);
-    for width in widths {
-      assert!((width - 1.0 / 3.0).abs() < f32::EPSILON);
-    }
+    let third = 1.0 / 3.0;
+    assert_widths(&widths("*,*,*", 0.6, BASIS), &[third, third, third]);
   }
 
   #[test]
@@ -491,12 +890,6 @@ mod tests {
 
   #[test]
   fn widths_split_remainder_evenly() {
-    let kinds = parse_columns_spec("*,C,*").unwrap();
-    let widths = column_widths(&kinds, 0.6);
-
-    assert_eq!(widths.len(), 3);
-    assert!((widths[0] - 0.2).abs() < f32::EPSILON);
-    assert!((widths[1] - 0.6).abs() < f32::EPSILON);
-    assert!((widths[2] - 0.2).abs() < f32::EPSILON);
+    assert_widths(&widths("*,C,*", 0.6, BASIS), &[0.2, 0.6, 0.2]);
   }
 }

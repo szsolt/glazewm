@@ -31,9 +31,9 @@ use crate::{
       update_window_state, WindowPositionTarget,
     },
     workspace::{
-      apply_center, apply_columns, apply_rotate, assign_columns,
+      apply_center, apply_layout, apply_rotate, assign_columns,
       effective_columns, focus_workspace, move_window_in_columns,
-      move_workspace_in_direction, next_center_width,
+      move_workspace_in_direction, next_columns_layout,
       reapply_assigned_columns, unassign_columns, update_workspace_config,
       workspace_center_window_id,
     },
@@ -355,36 +355,30 @@ impl WindowManager {
           reapply_assigned_columns(&workspace, center, state, config)
             .map(|_| ())
         } else {
-          apply_columns(
+          let layout = next_columns_layout(
             &workspace,
             args.spec_or_default(),
-            next_center_width(
-              &workspace,
-              args.spec_or_default(),
-              &args.bias_or_default(),
-              args.centers_or_default(),
-            )?,
+            args.centers_or_default(),
             &args.bias_or_default(),
-            None,
-            state,
-            config,
-          )
+          )?;
+          apply_layout(&workspace, &layout, None, state, config)
         }
       }
       InvokeCommand::AssignColumns(args) => {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
 
-        assign_columns(
+        let layout = next_columns_layout(
           &workspace,
           args.spec_or_default(),
-          next_center_width(
-            &workspace,
-            args.spec_or_default(),
-            &args.bias_or_default(),
-            args.centers_or_default(),
-          )?,
+          args.centers_or_default(),
           &args.bias_or_default(),
+        )?;
+        assign_columns(
+          &workspace,
+          &layout.spec,
+          layout.center,
+          &layout.bias,
           state,
           config,
         )
