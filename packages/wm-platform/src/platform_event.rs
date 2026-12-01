@@ -10,6 +10,8 @@ pub enum PlatformEvent {
   Keybinding(KeybindingEvent),
   Mouse(MouseEvent),
   DisplaySettingsChanged,
+  /// A title in a stack's title strip was clicked.
+  StackBarClicked(crate::StackBarClick),
 }
 
 #[derive(Clone, Debug)]

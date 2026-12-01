@@ -7,7 +7,9 @@ use wm_platform::{NativeWindow, RectDelta};
 
 use crate::{
   commands::{
-    container::{attach_container, set_focused_descendant},
+    container::{
+      attach_container, set_focused_descendant, stack_insert_target,
+    },
     window::run_window_rules,
     workspace::{
       reapply_assigned_columns, workspace_center_window_id, DwindleInsert,
@@ -203,9 +205,18 @@ fn create_window(
   let window_state =
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
 
+  // A new tiling window opened from inside a stack joins that stack,
+  // right after the focused tab.
+  let stack_target = match (&target_parent, &window_state) {
+    (None, WindowState::Tiling) => state
+      .focused_container()
+      .and_then(|focused| stack_insert_target(&focused)),
+    _ => None,
+  };
+
   // On a dwindle workspace, a new tiling window splits the focused one.
-  let dwindle = match (&target_parent, &window_state) {
-    (None, WindowState::Tiling) => {
+  let dwindle = match (&target_parent, &window_state, &stack_target) {
+    (None, WindowState::Tiling, None) => {
       let workspace = state
         .focused_container()
         .and_then(|focused| focused.workspace())
@@ -218,11 +229,13 @@ fn create_window(
 
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, add as a sibling of the focused container.
-  let (target_parent, target_index) = match (target_parent, &dwindle) {
-    (Some(parent), _) => (parent, 0),
-    (None, Some(dwindle)) => dwindle.target(),
-    (None, None) => insertion_target(&window_state, state)?,
-  };
+  let (target_parent, target_index) =
+    match (target_parent, stack_target, &dwindle) {
+      (Some(parent), _, _) => (parent, 0),
+      (None, Some(stack_target), _) => stack_target,
+      (None, None, Some(dwindle)) => dwindle.target(),
+      (None, None, None) => insertion_target(&window_state, state)?,
+    };
 
   let target_workspace =
     target_parent.workspace().context("No target workspace.")?;

@@ -4,7 +4,7 @@
 //! assignment can be unit-tested with plain indices in place of live
 //! windows.
 
-use wm_common::ColumnBias;
+use wm_common::{ColumnBias, StackStyle};
 use wm_platform::{LengthUnit, LengthValue};
 
 /// How wide a non-center column is.
@@ -24,10 +24,27 @@ pub(super) enum ColumnKind {
   /// by a `C:<length>` token; without one the layout's `center` applies.
   Center { width: Option<LengthValue> },
   /// A stack of exactly `count` windows.
-  Fixed { count: usize, width: ColumnWidth },
+  Fixed {
+    count: usize,
+    width: ColumnWidth,
+    style: Option<StackStyle>,
+  },
   /// A stack claiming an even share of the windows left over after the
   /// fixed columns take theirs.
-  Star { width: ColumnWidth },
+  Star {
+    width: ColumnWidth,
+    style: Option<StackStyle>,
+  },
+}
+
+impl ColumnKind {
+  /// The stack style set by the token's `/t`, `/s` or `/h` suffix.
+  pub fn style(&self) -> Option<StackStyle> {
+    match self {
+      Self::Center { .. } => None,
+      Self::Fixed { style, .. } | Self::Star { style, .. } => *style,
+    }
+  }
 }
 
 /// The workspace width and monitor scale factor that `%` and `px` column
@@ -79,10 +96,16 @@ pub(super) fn split_spec_list(spec: &str) -> anyhow::Result<Vec<&str>> {
 /// weight (`1:3`), a percentage (`*:30%`) or pixels (`1:400px`). On `C`
 /// it must be a percentage between 10% and 99% or pixels (`C:45%`).
 ///
-/// Errors on an unrecognised token, a zero fixed count, a width that is
-/// not a positive number, a bare weight on `C`, a spec with more than one
-/// `C`, or a `;` spec list. A `C` is optional: a spec without one lays
-/// the windows out as plain columns with no wide center.
+/// A number or `*` may end with `/t`, `/s` or `/h` (`*/t`, `1:3/s`),
+/// which stacks the column's windows tabbed, stacked or hidden. Once any
+/// column is stacked, the other columns keep to their minimum (their
+/// count, or one window for `*`) and the stacked columns take the rest.
+///
+/// Errors on an unrecognised token or stack style, a style on `C`, a zero
+/// fixed count, a width that is not a positive number, a bare weight on
+/// `C`, a spec with more than one `C`, or a `;` spec list. A `C` is
+/// optional: a spec without one lays the windows out as plain columns with
+/// no wide center.
 pub(super) fn parse_columns_spec(
   spec: &str,
 ) -> anyhow::Result<Vec<ColumnKind>> {
@@ -94,13 +117,22 @@ pub(super) fn parse_columns_spec(
   }
 
   let mut kinds = Vec::new();
-  for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-    let (base, width) = match token.split_once(':') {
-      Some((base, width)) => (base, Some(parse_width(width)?)),
+  for token in spec_tokens(spec) {
+    let (token_body, style) = match token.split_once('/') {
+      Some((body, style)) => (body, Some(parse_stack_style(style)?)),
       None => (token, None),
     };
 
+    let (base, width) = match token_body.split_once(':') {
+      Some((base, width)) => (base, Some(parse_width(width)?)),
+      None => (token_body, None),
+    };
+
     if base.eq_ignore_ascii_case("c") {
+      if style.is_some() {
+        anyhow::bail!("The center column `{token}` can't be stacked.");
+      }
+
       kinds.push(ColumnKind::Center {
         width: width.map(center_length).transpose()?,
       });
@@ -109,7 +141,7 @@ pub(super) fn parse_columns_spec(
 
     let width = width.unwrap_or(ColumnWidth::Weight(1.0));
     if base == "*" {
-      kinds.push(ColumnKind::Star { width });
+      kinds.push(ColumnKind::Star { width, style });
     } else {
       let count = base.parse::<usize>().map_err(|_| {
         anyhow::anyhow!("Column `{token}` must be a number, `*`, or `C`.")
@@ -117,7 +149,11 @@ pub(super) fn parse_columns_spec(
       if count == 0 {
         anyhow::bail!("Column count must be at least 1.");
       }
-      kinds.push(ColumnKind::Fixed { count, width });
+      kinds.push(ColumnKind::Fixed {
+        count,
+        width,
+        style,
+      });
     }
   }
 
@@ -131,6 +167,55 @@ pub(super) fn parse_columns_spec(
   }
 
   Ok(kinds)
+}
+
+/// The non-empty, trimmed tokens of a single column spec, left to
+/// right.
+pub(super) fn spec_tokens(spec: &str) -> impl Iterator<Item = &str> {
+  spec
+    .split(',')
+    .map(str::trim)
+    .filter(|token| !token.is_empty())
+}
+
+/// Parses the stack style after a token's `/`: `t` (tabbed), `s`
+/// (stacked) or `h` (hidden).
+fn parse_stack_style(style: &str) -> anyhow::Result<StackStyle> {
+  match style.trim().to_ascii_lowercase().as_str() {
+    "t" => Ok(StackStyle::Tabbed),
+    "s" => Ok(StackStyle::Stacked),
+    "h" => Ok(StackStyle::Hidden),
+    _ => anyhow::bail!(
+      "Stack style `/{style}` must be `/t` (tabbed), `/s` (stacked) or \
+       `/h` (hidden)."
+    ),
+  }
+}
+
+/// Rewrites the stack style of the token at `index` in `spec`, dropping
+/// any old `/t`, `/s` or `/h` suffix. `None` leaves the column unstacked.
+pub(super) fn with_token_style(
+  spec: &str,
+  index: usize,
+  style: Option<StackStyle>,
+) -> String {
+  spec_tokens(spec)
+    .enumerate()
+    .map(|(i, token)| {
+      if i != index {
+        return token.to_string();
+      }
+
+      let body = token.split_once('/').map_or(token, |(body, _)| body);
+      match style {
+        None => body.to_string(),
+        Some(StackStyle::Tabbed) => format!("{body}/t"),
+        Some(StackStyle::Stacked) => format!("{body}/s"),
+        Some(StackStyle::Hidden) => format!("{body}/h"),
+      }
+    })
+    .collect::<Vec<_>>()
+    .join(",")
 }
 
 /// Parses a column width: a bare number is a weight, a `%` suffix is a
@@ -194,9 +279,13 @@ fn center_length(width: ColumnWidth) -> anyhow::Result<LengthValue> {
 /// `center` (present iff `kinds` has a `C`) fills the `C` column; each
 /// fixed column takes its exact count; `*` columns share the leftover
 /// windows evenly, with `bias` deciding which end claims the odd window(s)
-/// when they don't divide evenly. Any windows still unplaced (fixed counts
-/// under-specify the total and there is no `*`) are appended to the last
-/// non-center column, so nothing is dropped.
+/// when they don't divide evenly. When any column is stacked, the other
+/// columns keep to their minimum (a fixed count, or one window for `*`)
+/// and the stacked columns share the leftover on top of their own
+/// minimum instead. Columns fill left to right, so with too few windows
+/// the right-hand ones come up short. Any windows still unplaced (fixed
+/// counts under-specify the total and nothing shares) are appended to
+/// the last non-center column, so nothing is dropped.
 ///
 /// Generic over the item so the assignment can be unit-tested with plain
 /// indices in place of live windows.
@@ -206,45 +295,50 @@ pub(super) fn distribute_columns<T>(
   rest: Vec<T>,
   bias: &ColumnBias,
 ) -> Vec<Vec<T>> {
-  // The `*` columns share whatever the fixed columns don't claim.
-  let fixed_total = kinds
-    .iter()
-    .map(|k| match k {
-      ColumnKind::Fixed { count, .. } => *count,
-      _ => 0,
-    })
-    .sum::<usize>();
-  let star_count = kinds
-    .iter()
-    .filter(|k| matches!(k, ColumnKind::Star { .. }))
-    .count();
-  let leftover = rest.len().saturating_sub(fixed_total);
-  let star_base = leftover.checked_div(star_count).unwrap_or(0);
-  let star_extra = leftover.checked_rem(star_count).unwrap_or(0);
+  let any_stacked = kinds.iter().any(|k| k.style().is_some());
+  let minimum = |kind: &ColumnKind| match kind {
+    ColumnKind::Fixed { count, .. } => *count,
+    ColumnKind::Star { .. } => usize::from(any_stacked),
+    ColumnKind::Center { .. } => 0,
+  };
+  let shares = |kind: &ColumnKind| {
+    if any_stacked {
+      kind.style().is_some()
+    } else {
+      matches!(kind, ColumnKind::Star { .. })
+    }
+  };
+
+  let minimum_total = kinds.iter().map(minimum).sum::<usize>();
+  let share_count = kinds.iter().filter(|k| shares(k)).count();
+  let leftover = rest.len().saturating_sub(minimum_total);
+  let share_base = leftover.checked_div(share_count).unwrap_or(0);
+  let share_extra = leftover.checked_rem(share_count).unwrap_or(0);
 
   let mut rest_iter = rest.into_iter();
-  let mut stars_seen = 0;
+  let mut sharers_seen = 0;
   let mut columns = Vec::with_capacity(kinds.len());
   for kind in kinds {
-    match kind {
-      ColumnKind::Center { .. } => columns.push(vec![center
+    if let ColumnKind::Center { .. } = kind {
+      columns.push(vec![center
         .take()
-        .expect("a `C` column requires a center window")]),
-      ColumnKind::Fixed { count, .. } => {
-        columns.push(rest_iter.by_ref().take(*count).collect());
-      }
-      ColumnKind::Star { .. } => {
-        // The odd leftover windows go to the first `star_extra` stars for
-        // a left bias, or the last `star_extra` stars for a right bias.
-        let gets_extra = match bias {
-          ColumnBias::Left => stars_seen < star_extra,
-          ColumnBias::Right => stars_seen >= star_count - star_extra,
-        };
-        let take = star_base + usize::from(gets_extra);
-        stars_seen += 1;
-        columns.push(rest_iter.by_ref().take(take).collect());
-      }
+        .expect("a `C` column requires a center window")]);
+      continue;
     }
+
+    let mut take = minimum(kind);
+    if shares(kind) {
+      // The odd leftover windows go to the first `share_extra` sharing
+      // columns for a left bias, or the last ones for a right bias.
+      let gets_extra = match bias {
+        ColumnBias::Left => sharers_seen < share_extra,
+        ColumnBias::Right => sharers_seen >= share_count - share_extra,
+      };
+      take += share_base + usize::from(gets_extra);
+      sharers_seen += 1;
+    }
+
+    columns.push(rest_iter.by_ref().take(take).collect());
   }
 
   let remaining = rest_iter.collect::<Vec<_>>();
@@ -295,6 +389,7 @@ pub(super) fn column_widths(
     }
     | ColumnKind::Star {
       width: ColumnWidth::Length(length),
+      ..
     } => Some(basis.fraction(length)),
     _ => None,
   };
@@ -305,6 +400,7 @@ pub(super) fn column_widths(
     }
     | ColumnKind::Star {
       width: ColumnWidth::Weight(weight),
+      ..
     } => *weight,
     _ => 0.0,
   };
@@ -469,13 +565,13 @@ pub(super) fn next_layout_index(
 
 #[cfg(test)]
 mod tests {
-  use wm_common::ColumnBias;
+  use wm_common::{ColumnBias, StackStyle};
   use wm_platform::{LengthUnit, LengthValue};
 
   use super::{
     center_fraction, column_widths, distribute_columns, laid_out_shape,
-    next_layout_index, parse_columns_spec, split_spec_list, ColumnKind,
-    ColumnShape, ColumnWidth, WidthBasis,
+    next_layout_index, parse_columns_spec, split_spec_list,
+    with_token_style, ColumnKind, ColumnShape, ColumnWidth, WidthBasis,
   };
 
   /// A 1000 px wide workspace at 100% scale.
@@ -487,6 +583,7 @@ mod tests {
   fn star(weight: f32) -> ColumnKind {
     ColumnKind::Star {
       width: ColumnWidth::Weight(weight),
+      style: None,
     }
   }
 
@@ -494,6 +591,7 @@ mod tests {
     ColumnKind::Fixed {
       count,
       width: ColumnWidth::Weight(weight),
+      style: None,
     }
   }
 
@@ -674,6 +772,7 @@ mod tests {
             amount: 400.0,
             unit: LengthUnit::Pixel,
           }),
+          style: None,
         },
         ColumnKind::Center {
           width: Some(LengthValue {
@@ -686,6 +785,7 @@ mod tests {
             amount: 0.3,
             unit: LengthUnit::Percentage,
           }),
+          style: None,
         },
       ]
     );
@@ -764,6 +864,87 @@ mod tests {
     assert!(parse_columns_spec("1:x,C").is_err());
     assert!(parse_columns_spec("1:inf,C").is_err());
     assert!(parse_columns_spec("1:,C").is_err());
+    // A stacked center, or an unknown stack style.
+    assert!(parse_columns_spec("*,C/t").is_err());
+    assert!(parse_columns_spec("*/x,C").is_err());
+  }
+
+  #[test]
+  fn parses_stack_styles() {
+    let kinds = parse_columns_spec("1:3/s,C,*/t,2/H").unwrap();
+    let styles = kinds.iter().map(ColumnKind::style).collect::<Vec<_>>();
+
+    assert_eq!(
+      styles,
+      vec![
+        Some(StackStyle::Stacked),
+        None,
+        Some(StackStyle::Tabbed),
+        Some(StackStyle::Hidden),
+      ]
+    );
+    assert!(matches!(
+      kinds[0],
+      ColumnKind::Fixed {
+        count: 1,
+        width: ColumnWidth::Weight(weight),
+        ..
+      } if (weight - 3.0).abs() < f32::EPSILON
+    ));
+  }
+
+  #[test]
+  fn rewrites_one_token_style() {
+    assert_eq!(
+      with_token_style("1:3, C:45%, */t", 0, Some(StackStyle::Hidden)),
+      "1:3/h,C:45%,*/t"
+    );
+    assert_eq!(with_token_style("*,C,*/t", 2, None), "*,C,*");
+  }
+
+  #[test]
+  fn stacked_column_collects_the_leftover() {
+    // `*,C,*/t`: the plain `*` keeps one window and the stacked one takes
+    // everything else.
+    let kinds = parse_columns_spec("*,C,*/t").unwrap();
+    let columns = distribute_columns(
+      &kinds,
+      Some(0),
+      vec![1, 2, 3, 4, 5],
+      &ColumnBias::Left,
+    );
+    assert_eq!(columns, vec![vec![1], vec![0], vec![2, 3, 4, 5]]);
+  }
+
+  #[test]
+  fn stacked_columns_share_the_leftover_by_bias() {
+    // Two stacked columns beside a fixed one split seven windows: the
+    // fixed column keeps two, each stacked column one plus an even share
+    // of the other three, and the odd window follows the bias.
+    let kinds = parse_columns_spec("*/t,2,*/s").unwrap();
+    let left = distribute_columns(
+      &kinds,
+      None,
+      (1..=7).collect(),
+      &ColumnBias::Left,
+    );
+    let right = distribute_columns(
+      &kinds,
+      None,
+      (1..=7).collect(),
+      &ColumnBias::Right,
+    );
+
+    assert_eq!(left, vec![vec![1, 2, 3], vec![4, 5], vec![6, 7]]);
+    assert_eq!(right, vec![vec![1, 2], vec![3, 4], vec![5, 6, 7]]);
+  }
+
+  #[test]
+  fn stacked_layout_fills_left_to_right_when_short() {
+    let kinds = parse_columns_spec("2,*,*/t").unwrap();
+    let columns =
+      distribute_columns(&kinds, None, vec![1, 2], &ColumnBias::Left);
+    assert_eq!(columns, vec![vec![1, 2], vec![], vec![]]);
   }
 
   #[test]

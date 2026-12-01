@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 use anyhow::Context;
 use tokio::sync::mpsc::{self};
@@ -6,7 +6,8 @@ use tracing::warn;
 use uuid::Uuid;
 use wm_common::{BindingModeConfig, HideCorner, WindowState, WmEvent};
 use wm_platform::{
-  Direction, Dispatcher, Display, NativeWindow, Point, Rect,
+  Direction, Dispatcher, Display, NativeWindow, Point, Rect, StackBar,
+  StackBarContent, WindowId,
 };
 #[cfg(target_os = "windows")]
 use wm_platform::{NativeWindowWindowsExt, OpacityValue};
@@ -26,6 +27,15 @@ use crate::{
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
 };
+
+/// A stack's title strip, with what it last showed.
+pub struct StackBarEntry {
+  pub bar: StackBar,
+
+  /// Rect, content and z-order anchor of the last `StackBar::show`, or
+  /// `None` while hidden.
+  pub shown: Option<(Rect, StackBarContent, Option<WindowId>)>,
+}
 
 pub struct WmState {
   /// Root node of the container tree. Monitors are the children of the
@@ -70,6 +80,9 @@ pub struct WmState {
   /// `ignore` command.
   pub ignored_windows: Vec<NativeWindow>,
 
+  /// Title strips of the stacks, keyed by the stack's id.
+  pub stack_bars: HashMap<Uuid, StackBarEntry>,
+
   /// Whether the WM is paused.
   pub is_paused: bool,
 
@@ -102,6 +115,7 @@ impl WmState {
       unmanaged_or_minimized_timestamp: None,
       binding_modes: Vec::new(),
       ignored_windows: Vec::new(),
+      stack_bars: HashMap::new(),
       is_paused: false,
       is_focus_synced: false,
       has_initialized: false,

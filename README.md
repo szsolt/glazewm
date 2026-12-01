@@ -274,6 +274,8 @@ Any column can take a `:<width>` suffix:
 - A `%` or `px` value sets the width outright (e.g. `*:30%`, `1:400px`). Pixels scale with the monitor's DPI and include the gaps.
 - On `C`, only `%` (10%–99%) or `px` is allowed (e.g. `C:45%`, `C:900px`). This overrides `center`.
 
+A number or `*` column can also be **stacked** with a `/t` (tabbed), `/s` (stacked) or `/h` (hidden) suffix, written before any width (e.g. `*/t`, `2/s:30%`). A stacked column shows one window at a time (see [Stacking](#config-stacking)). When any column is stacked, the stacked columns collect the windows the others don't take, instead of the `*` columns. `C` can't be stacked.
+
 Columns fill left-to-right. Say you have six windows open (one focused, five others):
 
 | Spec | Columns | Result |
@@ -364,6 +366,31 @@ general:
 | `rotate [--ccw]` | Rotate windows through the columns by one slot, preserving the layout shape. `--ccw` rotates counter-clockwise. |
 
 Within a columns layout, `move` in a direction is grid-aware — it shifts the focused window between columns and stacks rather than breaking the layout.
+
+### Config: Stacking
+
+A stack shows only one of its windows at a time, like i3's tabbed and stacked layouts. It comes in three styles:
+
+- `tabbed` — one row of titles side by side above the window.
+- `stacked` — one full-width title row per window above the window.
+- `hidden` — no titles. While focused, the visible window's border uses `hidden_border_color`, so you can tell more windows are behind it.
+
+The active title uses `window_effects.focused_window.border.color` (dimmed when the stack isn't focused). Clicking a title focuses that window. Like in i3, `focus` and `move` left/right switch between the windows of a tabbed stack, and up/down between those of a stacked or hidden one. A new window opened in a stack joins it right after the focused one. Titles are drawn on Windows only; on macOS a stack works the same but shows no titles.
+
+```yaml
+stacking:
+  # Style used by `stack-style` with no argument, and the first `--cycle` step.
+  default_style: tabbed
+  # Background of the titles that aren't active.
+  inactive_color: "#303030"
+  # Border of the focused window in a hidden-style stack.
+  hidden_border_color: "#ff8800"
+```
+
+| Command | Description |
+| --- | --- |
+| `stack-style [split\|tabbed\|stacked\|hidden]` | Stack the focused window's split in the given style, or `split` to turn stacking off. With no argument, uses `default_style`. A window directly under the workspace gets wrapped in a new split first. On a columns workspace, this restyles the focused window's column in the layout's spec instead. |
+| `stack-style --cycle` | Step through split, tabbed, stacked, hidden and back to split. |
 
 ### Config: Window rules
 

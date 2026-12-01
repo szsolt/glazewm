@@ -1,6 +1,6 @@
 use super::flatten_split_container;
 use crate::{
-  models::Container,
+  models::{Container, SplitContainer},
   traits::{CommonGetters, TilingDirectionGetters},
 };
 
@@ -16,6 +16,11 @@ use crate::{
 pub fn flatten_child_split_containers(
   parent: &Container,
 ) -> anyhow::Result<()> {
+  // A stack keeps its children as they are, since each one is a tab.
+  if parent.as_split().is_some_and(SplitContainer::is_stack) {
+    return Ok(());
+  }
+
   if let Ok(parent) = parent.as_direction_container() {
     // Get children that are either tiling windows or split containers.
     let tiling_children = parent
@@ -27,7 +32,10 @@ pub fn flatten_child_split_containers(
     if tiling_children.len() == 1 {
       // Handle case where the parent is a split container and has a
       // single split container child.
-      if let Some(split_child) = tiling_children[0].as_split() {
+      if let Some(split_child) = tiling_children[0]
+        .as_split()
+        .filter(|split_child| !split_child.is_stack())
+      {
         flatten_split_container(split_child.clone())?;
         parent.set_tiling_direction(parent.tiling_direction().inverse());
       }

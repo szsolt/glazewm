@@ -161,7 +161,7 @@ pub fn flatten_dwindle_leftovers(
   while let Some(split) = workspace.descendants().find_map(|container| {
     container
       .as_split()
-      .filter(|split| split.child_count() == 1)
+      .filter(|split| split.child_count() == 1 && !split.is_stack())
       .cloned()
   }) {
     let parent = split.parent().context("No parent.")?;
@@ -186,7 +186,9 @@ mod tests {
         reapply_assigned_columns, unassign_columns,
       },
     },
-    models::{Container, Monitor, TilingContainer, TilingWindow, Workspace},
+    models::{
+      Container, Monitor, TilingContainer, TilingWindow, Workspace,
+    },
     test_utils::mock_wm_state,
     traits::{CommonGetters, TilingDirectionGetters, TilingSizeGetters},
     user_config::UserConfig,
@@ -356,7 +358,8 @@ mod tests {
   fn not_dwindle_returns_none() {
     let (_state, workspace, _) = setup(1);
 
-    let dwindle = DwindleInsert::prepare(&workspace, &config("{}")).unwrap();
+    let dwindle =
+      DwindleInsert::prepare(&workspace, &config("{}")).unwrap();
     assert!(dwindle.is_none());
   }
 

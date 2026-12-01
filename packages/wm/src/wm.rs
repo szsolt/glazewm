@@ -17,8 +17,8 @@ use wm_platform::{
 use crate::{
   commands::{
     container::{
-      focus_container_by_id, focus_in_direction, set_tiling_direction,
-      toggle_tiling_direction,
+      focus_container_by_id, focus_in_direction, set_stack_style,
+      set_tiling_direction, toggle_tiling_direction,
     },
     general::{
       cycle_focus, disable_binding_mode, enable_binding_mode,
@@ -40,7 +40,8 @@ use crate::{
   },
   events::{
     handle_display_settings_changed, handle_mouse_move,
-    handle_window_destroyed, handle_window_focused, handle_window_hidden,
+    handle_stack_bar_clicked, handle_window_destroyed,
+    handle_window_focused, handle_window_hidden,
     handle_window_minimize_ended, handle_window_minimized,
     handle_window_moved_or_resized, handle_window_shown,
     handle_window_title_changed,
@@ -108,6 +109,9 @@ impl WindowManager {
       }
       PlatformEvent::Mouse(event) => {
         handle_mouse_move(&event, state, config)
+      }
+      PlatformEvent::StackBarClicked(click) => {
+        handle_stack_bar_clicked(&click, state)
       }
       PlatformEvent::Window(window_event) => match window_event {
         WindowEvent::Focused { window, .. } => {
@@ -400,6 +404,14 @@ impl WindowManager {
 
         assign_dwindle(&workspace);
         Ok(())
+      }
+      InvokeCommand::StackStyle { style, cycle } => {
+        match subject_container.as_tiling_window() {
+          Some(window) => {
+            set_stack_style(window, *style, *cycle, state, config)
+          }
+          None => Ok(()),
+        }
       }
       InvokeCommand::Rotate(args) => {
         let workspace =

@@ -166,3 +166,53 @@ fn workspace_focus_target(
 
   Ok(focus_target)
 }
+
+#[cfg(test)]
+mod tests {
+  use wm_common::StackStyle;
+  use wm_platform::Direction;
+
+  use super::*;
+  use crate::models::{SplitContainer, TilingWindow, Workspace};
+
+  /// Builds a stack of `a` and `b` in `style` on a workspace.
+  fn stack(style: StackStyle) -> (TilingWindow, TilingWindow) {
+    let a = TilingWindow::mock().call();
+    let b = TilingWindow::mock().call();
+    let split = SplitContainer::mock()
+      .tiling_containers(vec![a.clone().into(), b.clone().into()])
+      .call();
+    let _workspace = Workspace::mock()
+      .tiling_containers(vec![split.clone().into()])
+      .call();
+    split.set_stack_style(Some(style));
+
+    (a, b)
+  }
+
+  #[test]
+  fn left_and_right_walk_through_a_tabbed_stack() {
+    let (a, b) = stack(StackStyle::Tabbed);
+
+    let target =
+      tiling_focus_target(&a.clone().into(), &Direction::Right).unwrap();
+    assert_eq!(target, Some(b.clone().into()));
+
+    let target = tiling_focus_target(&b.into(), &Direction::Left).unwrap();
+    assert_eq!(target, Some(a.into()));
+  }
+
+  #[test]
+  fn up_and_down_walk_through_a_stacked_or_hidden_stack() {
+    for style in [StackStyle::Stacked, StackStyle::Hidden] {
+      let (a, b) = stack(style);
+
+      let target =
+        tiling_focus_target(&a.clone().into(), &Direction::Down).unwrap();
+      assert_eq!(target, Some(b.clone().into()));
+
+      let target = tiling_focus_target(&b.into(), &Direction::Up).unwrap();
+      assert_eq!(target, Some(a.into()));
+    }
+  }
+}

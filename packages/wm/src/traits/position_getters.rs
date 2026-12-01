@@ -23,6 +23,23 @@ macro_rules! impl_position_getters_as_resizable {
 
         let parent_rect = parent.to_rect()?;
 
+        // Every child of a stack fills the stack's rect below its title
+        // strip. Their tiling sizes are kept for when stacking is
+        // turned off.
+        if let Some(stack) =
+          parent.as_split().filter(|split| split.is_stack())
+        {
+          let strip_height =
+            stack.strip_height().min(parent_rect.height());
+
+          return Ok(Rect::from_xy(
+            parent_rect.x(),
+            parent_rect.y() + strip_height,
+            parent_rect.width(),
+            parent_rect.height() - strip_height,
+          ));
+        }
+
         let (horizontal_gap, vertical_gap) = self.inner_gaps()?;
         let inner_gap = match parent.tiling_direction() {
           TilingDirection::Vertical => vertical_gap,

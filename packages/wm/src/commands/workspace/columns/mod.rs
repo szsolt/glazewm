@@ -14,7 +14,7 @@ use anyhow::Context;
 use uuid::Uuid;
 use wm_common::{
   ColumnBias, ColumnLayout, DefaultLayout, FocusAfterClose, NamedLayout,
-  WorkspaceLayout,
+  StackStyle, StackStyleArg, WorkspaceLayout,
 };
 use wm_platform::{Direction, Rect};
 
@@ -23,12 +23,12 @@ use self::{
   spec::{
     center_fraction, clamp_center, column_widths, distribute_columns,
     laid_out_shape, next_layout_index, parse_columns_spec,
-    split_spec_list, ColumnKind, WidthBasis,
+    split_spec_list, with_token_style, ColumnKind, WidthBasis,
   },
 };
 use crate::{
   commands::{
-    container::focus_container_by_id,
+    container::{focus_container_by_id, next_stack_style},
     window::move_to_workspace_in_direction,
   },
   models::{Container, TilingWindow, WindowContainer, Workspace},
@@ -140,8 +140,94 @@ pub fn apply_layout(
     columns,
     widths,
     center,
+    styles: kinds.iter().map(ColumnKind::style).collect(),
   }
   .render(workspace, state, config)
+}
+
+/// Sets the stack style of the column holding `window`, when its
+/// workspace uses columns. The column's token in the layout's spec gets
+/// the new `/t`, `/s` or `/h` suffix (or loses it), the result is stored
+/// as the workspace's runtime layout, and the layout is applied again.
+/// The center column can't be stacked, so on `C` this only logs a
+/// warning.
+///
+/// Returns `false` when the workspace has no effective columns, leaving
+/// the caller to stack the window's split instead.
+pub fn set_column_stack_style(
+  window: &TilingWindow,
+  style: Option<StackStyleArg>,
+  cycle: bool,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  let workspace = window.workspace().context("No workspace.")?;
+  let Some(layout) = effective_columns(&workspace, config)? else {
+    return Ok(false);
+  };
+
+  // Lay the workspace out first, so its columns line up with the spec's
+  // tokens that hold windows.
+  let center_id = workspace_center_window_id(&workspace);
+  apply_layout(&workspace, &layout, center_id, state, config)?;
+
+  let kinds = parse_columns_spec(&layout.spec)?;
+  let grid = ColumnGrid::read(&workspace);
+  let filled_tokens =
+    token_window_counts(&kinds, grid.window_count(), &layout.bias)
+      .into_iter()
+      .enumerate()
+      .filter(|(_, count)| *count > 0)
+      .map(|(index, _)| index)
+      .collect::<Vec<_>>();
+
+  let token = grid
+    .find(window.id())
+    .and_then(|(column, _)| filled_tokens.get(column).copied())
+    .filter(|_| filled_tokens.len() == grid.columns.len());
+
+  let Some(token) = token else {
+    tracing::warn!(
+      "Window is not in a column of the layout `{}`.",
+      layout.spec
+    );
+    return Ok(true);
+  };
+
+  if let ColumnKind::Center { .. } = kinds[token] {
+    tracing::warn!("The center column can't be stacked.");
+    return Ok(true);
+  }
+
+  let new_style =
+    next_stack_style(kinds[token].style(), style, cycle, config);
+  let layout = ColumnLayout {
+    spec: with_token_style(&layout.spec, token, new_style),
+    ..layout
+  };
+
+  workspace
+    .set_assigned_layout(Some(WorkspaceLayout::Columns(layout.clone())));
+  apply_layout(&workspace, &layout, center_id, state, config)?;
+
+  Ok(true)
+}
+
+/// How many windows each of the spec's columns takes for `window_count`
+/// windows, in spec order.
+fn token_window_counts(
+  kinds: &[ColumnKind],
+  window_count: usize,
+  bias: &ColumnBias,
+) -> Vec<usize> {
+  let has_center =
+    kinds.iter().any(|k| matches!(k, ColumnKind::Center { .. }));
+  let rest = window_count.saturating_sub(usize::from(has_center));
+
+  distribute_columns(kinds, has_center.then_some(()), vec![(); rest], bias)
+    .iter()
+    .map(Vec::len)
+    .collect()
 }
 
 /// Assigns a column layout to the workspace and applies it immediately.
@@ -602,6 +688,7 @@ pub fn apply_rotate(
     columns,
     widths: grid.widths,
     center: grid.center,
+    styles: grid.styles,
   }
   .render(workspace, state, config)?;
 
@@ -740,50 +827,64 @@ pub fn move_window_in_columns(
     return Ok(false);
   };
 
-  match direction {
-    Direction::Up | Direction::Down => {
-      let target_row = match direction {
-        Direction::Up if row > 0 => row - 1,
-        Direction::Down if row + 1 < grid.columns[col].len() => row + 1,
-        // Top/bottom of the column: leave for the workspace of the
-        // monitor stacked in this direction (a no-op when there is none),
-        // re-tidying the columns we leave behind. As with the left/right
-        // edge, this is handled here rather than by the default mover,
-        // which would reparent the window into a new perpendicular split
-        // and break the declarative columns.
-        _ => {
-          move_to_workspace_in_direction(
-            window, direction, state, config,
-          )?;
-          return Ok(true);
-        }
-      };
-      grid.columns[col].swap(row, target_row);
+  // A tabbed column reorders its windows left/right, like i3; any other
+  // column reorders them up/down.
+  let is_tabbed = grid.styles.get(col) == Some(&Some(StackStyle::Tabbed));
+  let is_along_column = matches!(
+    (direction, is_tabbed),
+    (Direction::Up | Direction::Down, false)
+      | (Direction::Left | Direction::Right, true)
+  );
+
+  let target_row = match direction {
+    _ if !is_along_column => None,
+    Direction::Up | Direction::Left => row.checked_sub(1),
+    Direction::Down | Direction::Right => {
+      Some(row + 1).filter(|&next| next < grid.columns[col].len())
     }
-    Direction::Left | Direction::Right => {
-      let target_col = match direction {
-        Direction::Left if col > 0 => col - 1,
-        Direction::Right if col + 1 < grid.columns.len() => col + 1,
-        // Outermost column: leave for the adjacent monitor's workspace in
-        // this direction (a no-op when there is none), which re-tidies the
-        // columns we left behind. Handled here rather than by the default
-        // mover, which would re-column the window inside this workspace
-        // when it has stacked neighbours in its column.
-        _ => {
-          move_to_workspace_in_direction(
-            window, direction, state, config,
-          )?;
-          return Ok(true);
-        }
-      };
-      // Swap with the nearest window in the target column so both columns
-      // keep their window counts — the center stays a single window.
-      let target_row =
-        row.min(grid.columns[target_col].len().saturating_sub(1));
-      let moved = grid.columns[col][row].clone();
-      grid.columns[col][row] =
-        grid.columns[target_col][target_row].clone();
-      grid.columns[target_col][target_row] = moved;
+  };
+
+  if let Some(target_row) = target_row {
+    grid.columns[col].swap(row, target_row);
+  } else {
+    match direction {
+      Direction::Left | Direction::Right => {
+        let target_col = match direction {
+          Direction::Left if col > 0 => col - 1,
+          Direction::Right if col + 1 < grid.columns.len() => col + 1,
+          // Outermost column: leave for the adjacent monitor's workspace
+          // in this direction (a no-op when there is none), which
+          // re-tidies the columns we left behind. Handled here rather
+          // than by the default mover, which would re-column the window
+          // inside this workspace when it has stacked neighbours in its
+          // column.
+          _ => {
+            move_to_workspace_in_direction(
+              window, direction, state, config,
+            )?;
+            return Ok(true);
+          }
+        };
+        // Swap with the nearest window in the target column so both
+        // columns keep their window counts — the center stays a single
+        // window.
+        let target_row =
+          row.min(grid.columns[target_col].len().saturating_sub(1));
+        let moved = grid.columns[col][row].clone();
+        grid.columns[col][row] =
+          grid.columns[target_col][target_row].clone();
+        grid.columns[target_col][target_row] = moved;
+      }
+      // Top/bottom of the column, or up/down out of a tabbed column:
+      // leave for the workspace of the monitor stacked in this direction
+      // (a no-op when there is none), re-tidying the columns we leave
+      // behind. As with the left/right edge, this is handled here rather
+      // than by the default mover, which would reparent the window into a
+      // new perpendicular split and break the declarative columns.
+      Direction::Up | Direction::Down => {
+        move_to_workspace_in_direction(window, direction, state, config)?;
+        return Ok(true);
+      }
     }
   }
 
@@ -797,7 +898,8 @@ pub fn move_window_in_columns(
 mod tests {
   use uuid::Uuid;
   use wm_common::{
-    ColumnBias, ColumnLayout, ParsedConfig, WorkspaceLayout,
+    ColumnBias, ColumnLayout, ParsedConfig, StackStyle, StackStyleArg,
+    WorkspaceLayout,
   };
   use wm_platform::{Direction, Rect};
 
@@ -805,8 +907,8 @@ mod tests {
     apply_center, apply_layout, apply_rotate, assign_columns,
     column_focus_after_close, effective_columns, focused_window_id,
     grid::ColumnGrid, move_window_in_columns, next_columns_layout,
-    reapply_assigned_columns, store_center_width, unassign_columns,
-    workspace_center_window_id,
+    reapply_assigned_columns, set_column_stack_style, store_center_width,
+    unassign_columns, workspace_center_window_id,
   };
   use crate::{
     commands::{
@@ -1279,6 +1381,49 @@ mod tests {
     assert_eq!(
       id_grid(&workspace),
       vec![vec![ids[1], ids[0]], vec![ids[2]], vec![ids[3], ids[4]]]
+    );
+  }
+
+  /// A tabbed column reorders its windows left/right and swaps with the
+  /// neighbouring column past its last tab; a stacked one uses up/down.
+  #[test]
+  fn tabbed_column_moves_left_and_right() {
+    let (mut state, workspace, windows) = setup(4);
+    let config = config_with_default_columns("C,*/t");
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    apply_columns(
+      &workspace,
+      "C,*/t",
+      0.6,
+      &ColumnBias::Left,
+      Some(ids[0]),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[0]], vec![ids[1], ids[2], ids[3]]]
+    );
+
+    let window = WindowContainer::TilingWindow(windows[1].clone());
+    for direction in [Direction::Right, Direction::Down] {
+      move_window_in_columns(&window, &direction, &mut state, &config)
+        .unwrap();
+    }
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[0]], vec![ids[2], ids[1], ids[3]]]
+    );
+
+    for direction in [Direction::Left, Direction::Left] {
+      move_window_in_columns(&window, &direction, &mut state, &config)
+        .unwrap();
+    }
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[1]], vec![ids[0], ids[2], ids[3]]]
     );
   }
 
@@ -1785,5 +1930,117 @@ mod tests {
     assert_eq!(target(3, &neighbor_config), Some(ids[4]));
     assert_eq!(target(0, &neighbor_config), None);
     assert_eq!(target(3, &default_config), None);
+  }
+
+  /// The stack style of each top-level column, left to right.
+  fn column_styles(workspace: &Workspace) -> Vec<Option<StackStyle>> {
+    ColumnGrid::read(workspace).styles
+  }
+
+  /// A stacked column keeps its style as windows open and close, down to
+  /// a single window.
+  #[test]
+  fn stacked_column_survives_open_and_close() {
+    let (mut state, workspace, windows) = setup(5);
+    let config = mock_user_config();
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    assign_columns(
+      &workspace,
+      "*,C,*/t",
+      0.6,
+      &ColumnBias::Left,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(column_counts(&workspace), vec![1, 1, 3]);
+
+    let stacked = ColumnGrid::read(&workspace).columns[2]
+      .iter()
+      .map(CommonGetters::id)
+      .collect::<Vec<_>>();
+
+    for (closed, counts) in
+      stacked.iter().take(2).zip([vec![1, 1, 2], vec![1, 1, 1]])
+    {
+      let index = ids.iter().position(|id| id == closed).unwrap();
+      let center = workspace_center_window_id(&workspace);
+      unmanage_window(windows[index].clone().into(), &mut state).unwrap();
+      reapply_assigned_columns(&workspace, center, &mut state, &config)
+        .unwrap();
+
+      assert_eq!(column_counts(&workspace), counts);
+      assert_eq!(
+        column_styles(&workspace),
+        vec![None, None, Some(StackStyle::Tabbed)]
+      );
+    }
+
+    let opened = TilingWindow::mock().call();
+    attach_container(&opened.into(), &workspace.clone().into(), None)
+      .unwrap();
+    let center = workspace_center_window_id(&workspace);
+    reapply_assigned_columns(&workspace, center, &mut state, &config)
+      .unwrap();
+
+    assert_eq!(column_counts(&workspace), vec![1, 1, 2]);
+    assert_eq!(
+      column_styles(&workspace),
+      vec![None, None, Some(StackStyle::Tabbed)]
+    );
+  }
+
+  /// `stack-style` on a columns workspace restyles the window's column in
+  /// the stored spec, and leaves the center alone.
+  #[test]
+  fn stack_style_rewrites_the_column_token() {
+    let (mut state, workspace, windows) = setup(4);
+    let config = mock_user_config();
+
+    assign_columns(
+      &workspace,
+      "*,C,*",
+      0.6,
+      &ColumnBias::Left,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(column_counts(&workspace), vec![2, 1, 1]);
+
+    let grid = ColumnGrid::read(&workspace);
+    let right = grid.columns[2][0].clone();
+    let center = grid.columns[1][0].clone();
+    let assigned_spec =
+      |workspace: &Workspace| match workspace.assigned_layout() {
+        Some(WorkspaceLayout::Columns(layout)) => layout.spec,
+        other => panic!("Unexpected layout {other:?}."),
+      };
+
+    assert!(set_column_stack_style(
+      &right,
+      Some(StackStyleArg::Tabbed),
+      false,
+      &mut state,
+      &config,
+    )
+    .unwrap());
+    assert_eq!(assigned_spec(&workspace), "*,C,*/t");
+    assert_eq!(column_counts(&workspace), vec![1, 1, 2]);
+    assert_eq!(
+      column_styles(&workspace),
+      vec![None, None, Some(StackStyle::Tabbed)]
+    );
+
+    set_column_stack_style(&center, None, true, &mut state, &config)
+      .unwrap();
+    assert_eq!(assigned_spec(&workspace), "*,C,*/t");
+
+    set_column_stack_style(&right, None, true, &mut state, &config)
+      .unwrap();
+    assert_eq!(assigned_spec(&workspace), "*,C,*/s");
+
+    assert!(windows.iter().all(|window| window.workspace().is_some()));
   }
 }
