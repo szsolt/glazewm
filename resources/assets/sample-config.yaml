@@ -152,6 +152,10 @@ stacking:
   # Background of the titles that aren't active.
   inactive_color: '#303030'
 
+  # Background of a title whose window asked for attention (e.g. a
+  # terminal bell) and hasn't been focused since. Windows only.
+  attention_color: '#a83232'
+
   # Border of the focused window in a hidden-style stack.
   hidden_border_color: '#ff8800'
 

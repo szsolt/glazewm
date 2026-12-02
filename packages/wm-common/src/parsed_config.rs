@@ -294,6 +294,10 @@ pub struct StackingConfig {
   /// Background of the inactive titles in a stack's title strip.
   pub inactive_color: Color,
 
+  /// Background of an inactive title whose window asked for attention,
+  /// e.g. a terminal ringing its bell.
+  pub attention_color: Color,
+
   /// Border color of the visible window in a hidden-style stack.
   pub hidden_border_color: Color,
 }
@@ -306,6 +310,12 @@ impl Default for StackingConfig {
         r: 48,
         g: 48,
         b: 48,
+        a: 255,
+      },
+      attention_color: Color {
+        r: 168,
+        g: 50,
+        b: 50,
         a: 255,
       },
       hidden_border_color: Color {

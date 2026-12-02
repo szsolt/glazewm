@@ -1,6 +1,7 @@
-use std::collections::hash_map::Entry;
+use std::collections::{hash_map::Entry, HashSet};
 
 use anyhow::Context;
+use uuid::Uuid;
 #[cfg(target_os = "windows")]
 use wm_common::WindowEffectConfig;
 use wm_common::{
@@ -129,7 +130,12 @@ fn sync_stack_bars(
     .retain(|id, _| stacks.iter().any(|stack| stack.id() == *id));
 
   for stack in stacks {
-    let target = stack_bar_target(&stack, focused_container, config);
+    let target = stack_bar_target(
+      &stack,
+      focused_container,
+      &state.attention_windows,
+      config,
+    );
 
     let entry = match state.stack_bars.entry(stack.id()) {
       Entry::Occupied(entry) => entry.into_mut(),
@@ -167,9 +173,13 @@ fn sync_stack_bars(
 /// Where and what the title strip of `stack` shows, and the window it
 /// sits above. `None` when the strip is hidden: its workspace is not
 /// displayed, its style has no strip, or an outer stack hides it.
+///
+/// A tab holding any of `attention_windows` is marked as needing
+/// attention.
 fn stack_bar_target(
   stack: &SplitContainer,
   focused_container: &Container,
+  attention_windows: &HashSet<Uuid>,
   config: &UserConfig,
 ) -> Option<StackBarState> {
   if stack.strip_rows() == 0
@@ -193,6 +203,9 @@ fn stack_bar_target(
     .map(|child| StackBarTab {
       title: tab_title(&child.clone().into()),
       is_active: Some(child.id()) == active_id,
+      needs_attention: child
+        .self_and_descendants()
+        .any(|container| attention_windows.contains(&container.id())),
     })
     .collect();
 
@@ -226,6 +239,7 @@ fn stack_bar_target(
       tabs,
       active_color,
       inactive_color,
+      attention_color: config.value.stacking.attention_color.clone(),
     },
     above,
   })
@@ -860,6 +874,8 @@ fn apply_transparency_effect(
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashSet;
+
   use wm_common::StackStyle;
   use wm_platform::StackBarLayout;
 
@@ -868,6 +884,7 @@ mod tests {
     commands::container::set_focused_descendant,
     models::{Monitor, SplitContainer, TilingWindow, Workspace},
     test_utils::mock_user_config,
+    traits::CommonGetters,
   };
 
   /// Builds a displayed workspace holding `stack[a, inner[b, c]]`, both
@@ -906,10 +923,31 @@ mod tests {
       (StackStyle::Hidden, None),
     ] {
       let (stack, _, a, _) = nested_stack(style);
-      let target = stack_bar_target(&stack, &a.into(), &config);
+      let target =
+        stack_bar_target(&stack, &a.into(), &HashSet::new(), &config);
 
       assert_eq!(target.map(|target| target.content.layout), layout);
     }
+  }
+
+  /// A tab is marked when any window in it asked for attention.
+  #[test]
+  fn tab_holding_an_attention_window_is_marked() {
+    let config = mock_user_config();
+    let (stack, _, a, b) = nested_stack(StackStyle::Tabbed);
+    let attention = HashSet::from([b.id()]);
+
+    let marks = stack_bar_target(&stack, &a.into(), &attention, &config)
+      .map(|target| {
+        target
+          .content
+          .tabs
+          .iter()
+          .map(|tab| tab.needs_attention)
+          .collect::<Vec<_>>()
+      });
+
+    assert_eq!(marks, Some(vec![false, true]));
   }
 
   #[test]
@@ -917,10 +955,16 @@ mod tests {
     let config = mock_user_config();
     let (_, inner, a, b) = nested_stack(StackStyle::Tabbed);
 
-    assert!(stack_bar_target(&inner, &a.into(), &config).is_none());
+    assert!(
+      stack_bar_target(&inner, &a.into(), &HashSet::new(), &config)
+        .is_none()
+    );
 
     set_focused_descendant(&b.clone().into(), None);
-    assert!(stack_bar_target(&inner, &b.into(), &config).is_some());
+    assert!(
+      stack_bar_target(&inner, &b.into(), &HashSet::new(), &config)
+        .is_some()
+    );
   }
 
   #[test]

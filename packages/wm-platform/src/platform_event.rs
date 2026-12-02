@@ -72,6 +72,18 @@ pub enum WindowEvent {
     notification: WindowEventNotification,
   },
 
+  /// Window asked for the user's attention by flashing its taskbar
+  /// button, e.g. a terminal ringing its bell.
+  ///
+  /// # Platform-specific
+  ///
+  /// - **Windows**: Corresponds to the `HSHELL_FLASH` shell hook message.
+  /// - **macOS**: Never emitted.
+  Flashed {
+    window: NativeWindow,
+    notification: WindowEventNotification,
+  },
+
   /// Window was destroyed.
   Destroyed {
     window_id: WindowId,
@@ -91,7 +103,8 @@ impl WindowEvent {
       | Self::Minimized { window, .. }
       | Self::MinimizeEnded { window, .. }
       | Self::Shown { window, .. }
-      | Self::TitleChanged { window, .. } => Some(window),
+      | Self::TitleChanged { window, .. }
+      | Self::Flashed { window, .. } => Some(window),
       Self::Destroyed { .. } => None,
     }
   }
@@ -107,6 +120,7 @@ impl WindowEvent {
       | Self::MinimizeEnded { notification, .. }
       | Self::Shown { notification, .. }
       | Self::TitleChanged { notification, .. }
+      | Self::Flashed { notification, .. }
       | Self::Destroyed { notification, .. } => notification,
     }
   }

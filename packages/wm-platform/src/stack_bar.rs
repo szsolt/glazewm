@@ -16,6 +16,10 @@ pub enum StackBarLayout {
 pub struct StackBarTab {
   pub title: String,
   pub is_active: bool,
+
+  /// Whether a window in the tab asked for attention since it was last
+  /// focused.
+  pub needs_attention: bool,
 }
 
 /// What a `StackBar` draws.
@@ -29,6 +33,9 @@ pub struct StackBarContent {
 
   /// Background of the other titles.
   pub inactive_color: Color,
+
+  /// Background of an inactive title that asked for attention.
+  pub attention_color: Color,
 }
 
 /// Identifies a `StackBar` in click events.

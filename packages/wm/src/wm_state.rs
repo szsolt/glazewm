@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Instant};
+use std::{
+  collections::{HashMap, HashSet},
+  time::Instant,
+};
 
 use anyhow::Context;
 use tokio::sync::mpsc::{self};
@@ -87,6 +90,10 @@ pub struct WmState {
   /// Title strips of the stacks, keyed by the stack's id.
   pub stack_bars: HashMap<Uuid, StackBarEntry>,
 
+  /// Windows that asked for attention (e.g. a terminal bell) and haven't
+  /// been focused since. Their stack titles are highlighted.
+  pub attention_windows: HashSet<Uuid>,
+
   /// Whether the WM is paused.
   pub is_paused: bool,
 
@@ -120,6 +127,7 @@ impl WmState {
       binding_modes: Vec::new(),
       ignored_windows: Vec::new(),
       stack_bars: HashMap::new(),
+      attention_windows: HashSet::new(),
       is_paused: false,
       is_focus_synced: false,
       has_initialized: false,

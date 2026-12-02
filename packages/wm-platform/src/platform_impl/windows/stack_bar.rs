@@ -332,6 +332,8 @@ fn paint(hwnd: HWND) {
       {
         let color = if tab.is_active {
           &content.active_color
+        } else if tab.needs_attention {
+          &content.attention_color
         } else {
           &content.inactive_color
         };

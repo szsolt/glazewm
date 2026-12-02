@@ -375,7 +375,7 @@ A stack shows only one of its windows at a time, like i3's tabbed and stacked la
 - `stacked` — one full-width title row per window above the window.
 - `hidden` — no titles. While focused, the visible window's border uses `hidden_border_color`, so you can tell more windows are behind it.
 
-The active title uses `window_effects.focused_window.border.color` (dimmed when the stack isn't focused). Clicking a title focuses that window. Like in i3, `focus` and `move` left/right switch between the windows of a tabbed stack, and up/down between those of a stacked or hidden one. Outside a columns layout, a new window opened in a stack joins it right after the focused one. Titles are drawn on Windows only; on macOS a stack works the same but shows no titles.
+The active title uses `window_effects.focused_window.border.color` (dimmed when the stack isn't focused). Clicking a title focuses that window. When a window in an inactive tab flashes its taskbar button, for example a terminal ringing its bell, its title turns `attention_color` until you focus it. Windows Terminal only flashes on a bell when its profile sets `"bellStyle": ["audible", "taskbar"]`. Like in i3, `focus` and `move` left/right switch between the windows of a tabbed stack, and up/down between those of a stacked or hidden one. Outside a columns layout, a new window opened in a stack joins it right after the focused one. Titles are drawn on Windows only; on macOS a stack works the same but shows no titles.
 
 ```yaml
 stacking:
@@ -383,6 +383,8 @@ stacking:
   default_style: tabbed
   # Background of the titles that aren't active.
   inactive_color: "#303030"
+  # Background of a title whose window asked for attention.
+  attention_color: "#a83232"
   # Border of the focused window in a hidden-style stack.
   hidden_border_color: "#ff8800"
 ```
