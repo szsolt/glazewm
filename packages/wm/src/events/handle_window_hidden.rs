@@ -7,8 +7,8 @@ use crate::{
     container::set_focused_descendant,
     window::unmanage_window,
     workspace::{
-      column_focus_after_close, reapply_assigned_columns,
-      workspace_center_window_id,
+      column_focus_after_close, flatten_dwindle_leftovers,
+      reapply_assigned_columns, CenterChoice,
     },
   },
   traits::{CommonGetters, WindowGetters},
@@ -43,10 +43,8 @@ pub fn handle_window_hidden(
     {
       let workspace = window.workspace();
 
-      // Note the current center before unmanaging so the reapply keeps it
-      // in place — closing a side window shouldn't move the center
-      // window.
-      let center = workspace.as_ref().and_then(workspace_center_window_id);
+      // Pick the next focus before unmanaging, while the column grid
+      // still holds the hidden window.
       let focus_target = column_focus_after_close(&window, state, config)?;
 
       unmanage_window(window, state)?;
@@ -60,7 +58,13 @@ pub fn handle_window_hidden(
 
       // Re-tidy the workspace's columns (if any) now a window's gone.
       if let Some(workspace) = workspace {
-        reapply_assigned_columns(&workspace, center, state, config)?;
+        flatten_dwindle_leftovers(&workspace, config)?;
+        reapply_assigned_columns(
+          &workspace,
+          CenterChoice::Keep,
+          state,
+          config,
+        )?;
       }
     }
   }

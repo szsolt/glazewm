@@ -1,4 +1,7 @@
-use std::time::Instant;
+use std::{
+  collections::{HashMap, HashSet},
+  time::Instant,
+};
 
 use anyhow::Context;
 use tokio::sync::mpsc::{self};
@@ -6,7 +9,8 @@ use tracing::warn;
 use uuid::Uuid;
 use wm_common::{BindingModeConfig, HideCorner, WindowState, WmEvent};
 use wm_platform::{
-  Direction, Dispatcher, Display, NativeWindow, Point, Rect,
+  Direction, Dispatcher, Display, NativeWindow, Point, Rect, StackBar,
+  StackBarContent, WindowId,
 };
 #[cfg(target_os = "windows")]
 use wm_platform::{NativeWindowWindowsExt, OpacityValue};
@@ -27,6 +31,24 @@ use crate::{
   user_config::UserConfig,
 };
 
+/// A stack's title strip, with what it last showed.
+pub struct StackBarEntry {
+  pub bar: StackBar,
+
+  /// What the last `StackBar::show` drew, or `None` while hidden.
+  pub shown: Option<StackBarState>,
+}
+
+/// Where a stack's title strip sits and what it draws.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackBarState {
+  pub rect: Rect,
+  pub content: StackBarContent,
+
+  /// The window the strip sits directly above in z-order, else on top.
+  pub above: Option<WindowId>,
+}
+
 pub struct WmState {
   /// Root node of the container tree. Monitors are the children of the
   /// root node, followed by workspaces, then split containers/windows.
@@ -42,21 +64,16 @@ pub struct WmState {
   /// workspace focus.
   pub recent_workspace_name: Option<String>,
 
-  /// Id of the window most recently phased out of the center slot,
-  /// whether by the `center` command or by another window taking the
-  /// center (e.g. a freshly opened window that auto-centers).
-  ///
-  /// Lets `center` toggle: when the center window is focused, it swaps
-  /// back with this window, enabling fast switching between two
-  /// windows.
-  pub last_centered_out: Option<Uuid>,
-
   /// The previously focused window that had focus effects applied.
   ///
   /// Used to efficiently update window effects by only removing focus
   /// effects from the previous window rather than all windows when focus
   /// changes.
   pub prev_effects_window: Option<WindowContainer>,
+
+  /// Id of the window that has the hidden-stack border color, so it is
+  /// reset once the window leaves its stack even with borders disabled.
+  pub hidden_border_window: Option<Uuid>,
 
   /// Time since a previously focused window was unmanaged or minimized.
   ///
@@ -69,6 +86,13 @@ pub struct WmState {
   /// Windows that the WM should ignore. Windows can be added via the
   /// `ignore` command.
   pub ignored_windows: Vec<NativeWindow>,
+
+  /// Title strips of the stacks, keyed by the stack's id.
+  pub stack_bars: HashMap<Uuid, StackBarEntry>,
+
+  /// Windows that asked for attention (e.g. a terminal bell) and haven't
+  /// been focused since. Their stack titles are highlighted.
+  pub attention_windows: HashSet<Uuid>,
 
   /// Whether the WM is paused.
   pub is_paused: bool,
@@ -97,11 +121,13 @@ impl WmState {
       dispatcher,
       pending_sync: PendingSync::default(),
       prev_effects_window: None,
+      hidden_border_window: None,
       recent_workspace_name: None,
-      last_centered_out: None,
       unmanaged_or_minimized_timestamp: None,
       binding_modes: Vec::new(),
       ignored_windows: Vec::new(),
+      stack_bars: HashMap::new(),
+      attention_windows: HashSet::new(),
       is_paused: false,
       is_focus_synced: false,
       has_initialized: false,
@@ -707,6 +733,10 @@ impl Drop for WmState {
       // Reset any effects on Windows.
       #[cfg(target_os = "windows")]
       {
+        // Shown windows stay invisible while cloaked, e.g. inactive stack
+        // members or windows on other workspaces.
+        let _ = window.native().set_cloaked(false);
+
         if let Err(err) = window.native().show() {
           warn!("Failed to show window: {:?}", err);
         }

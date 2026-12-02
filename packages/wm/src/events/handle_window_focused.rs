@@ -46,6 +46,10 @@ pub fn handle_window_focused(
     if window.display_state() == DisplayState::Hiding {
       return Ok(());
     }
+
+    if state.attention_windows.remove(&window.id()) {
+      state.pending_sync.queue_stack_bars_update();
+    }
   }
 
   // Focus effect should be updated for any change in focus that shouldn't

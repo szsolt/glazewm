@@ -263,6 +263,7 @@ impl Workspace {
       bind_to_monitor: None,
       keep_alive: false,
       columns: None,
+      layout: None,
     };
 
     let workspace = Self::new(config, gaps_config, tiling_direction);

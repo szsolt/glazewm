@@ -6,7 +6,7 @@ use tracing::Level;
 use uuid::Uuid;
 use wm_platform::{Delta, Direction, LengthValue, OpacityValue};
 
-use crate::TilingDirection;
+use crate::{StackStyleArg, TilingDirection};
 
 const VERSION: &str = env!("VERSION_NUMBER");
 
@@ -162,6 +162,19 @@ pub enum InvokeCommand {
   Columns(InvokeColumnsCommand),
   AssignColumns(InvokeColumnsCommand),
   UnassignColumns,
+  AssignDwindle,
+  /// Sets the stack style of the focused window's slot. `split` turns
+  /// stacking off.
+  StackStyle {
+    /// Style to set. Omitted, it uses `stacking.default_style`.
+    #[clap(value_enum, conflicts_with = "cycle")]
+    style: Option<StackStyleArg>,
+
+    /// Move to the next style: from split to `stacking.default_style`,
+    /// then on through tabbed, stacked, hidden and back to split.
+    #[clap(long)]
+    cycle: bool,
+  },
   Rotate(InvokeRotateCommand),
   Center,
   Move(InvokeMoveCommand),

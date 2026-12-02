@@ -12,7 +12,10 @@ mod spec;
 
 use anyhow::Context;
 use uuid::Uuid;
-use wm_common::{ColumnBias, ColumnLayout, FocusAfterClose};
+use wm_common::{
+  ColumnBias, ColumnLayout, DefaultLayout, FocusAfterClose, NamedLayout,
+  StackStyle, WorkspaceLayout,
+};
 use wm_platform::{Direction, Rect};
 
 use self::{
@@ -20,12 +23,13 @@ use self::{
   spec::{
     center_fraction, clamp_center, column_widths, distribute_columns,
     laid_out_shape, next_layout_index, parse_columns_spec,
-    split_spec_list, ColumnKind, WidthBasis,
+    split_spec_list, token_window_counts, with_token_style, ColumnKind,
+    WidthBasis,
   },
 };
 use crate::{
   commands::{
-    container::focus_container_by_id,
+    container::{focus_container_by_id, StackStyleChange},
     window::move_to_workspace_in_direction,
   },
   models::{Container, TilingWindow, WindowContainer, Workspace},
@@ -57,15 +61,26 @@ use crate::{
 /// dropped and the widths renormalise, so a wide spec still degrades
 /// cleanly on a small monitor.
 ///
-/// The `C` column takes `preferred_center` when set and that window is
+/// Which window a columns layout puts in its `C` column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CenterChoice {
+  /// The window the workspace last recorded in its center, so a reapply
+  /// that isn't meant to move the center (e.g. after a side window
+  /// closes) leaves it in place.
+  Keep,
+  /// The focused window, e.g. on switch-in or when a new window opens.
+  Focused,
+  /// This window, e.g. one just moved onto the workspace.
+  Window(Uuid),
+}
+
+/// The `C` column takes the window `center` picks when that window is
 /// still present, otherwise the focused window, otherwise the middle
-/// window by position. Passing the current center as `preferred_center`
-/// keeps the layout stable across reapplies that aren't meant to move the
-/// center (e.g. after a side window closes).
+/// window by position.
 pub fn apply_layout(
   workspace: &Workspace,
   layout: &ColumnLayout,
-  preferred_center: Option<Uuid>,
+  center: CenterChoice,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
@@ -93,6 +108,11 @@ pub fn apply_layout(
       // Center = the preferred center window if it's still present, else
       // the focused tiling window, else the middle one by position.
       let focused_id = focused_window_id(workspace);
+      let preferred_center = match center {
+        CenterChoice::Keep => workspace.center_window_id(),
+        CenterChoice::Focused => None,
+        CenterChoice::Window(id) => Some(id),
+      };
 
       let center_index = preferred_center
         .and_then(|id| windows.iter().position(|window| window.id() == id))
@@ -107,7 +127,7 @@ pub fn apply_layout(
 
       // A different window is taking the center, so the one it phases out
       // becomes the `center` toggle's swap-back target.
-      remember_outgoing_center(workspace, center_window.id(), state);
+      remember_outgoing_center(workspace, center_window.id());
 
       let rest = windows
         .iter()
@@ -137,15 +157,83 @@ pub fn apply_layout(
     columns,
     widths,
     center,
+    styles: kinds.iter().map(ColumnKind::style).collect(),
   }
   .render(workspace, state, config)
 }
 
+/// Sets the stack style of the column holding `window`, when its
+/// workspace uses columns. The column's token in the layout's spec gets
+/// the new `/t`, `/s` or `/h` suffix (or loses it), the result is stored
+/// as the workspace's runtime layout, and the layout is applied again.
+/// The center column can't be stacked, so on `C` this only logs a
+/// warning.
+///
+/// Returns `false` when the workspace has no effective columns, leaving
+/// the caller to stack the window's split instead.
+pub fn set_column_stack_style(
+  window: &TilingWindow,
+  change: StackStyleChange,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  let workspace = window.workspace().context("No workspace.")?;
+  let Some(layout) = effective_columns(&workspace, config)? else {
+    return Ok(false);
+  };
+
+  // Lay the workspace out first, so its columns line up with the spec's
+  // tokens that hold windows.
+  apply_layout(&workspace, &layout, CenterChoice::Keep, state, config)?;
+
+  let kinds = parse_columns_spec(&layout.spec)?;
+  let grid = ColumnGrid::read(&workspace);
+  let filled_tokens =
+    token_window_counts(&kinds, grid.window_count(), &layout.bias)
+      .into_iter()
+      .enumerate()
+      .filter(|(_, count)| *count > 0)
+      .map(|(index, _)| index)
+      .collect::<Vec<_>>();
+
+  let token = grid
+    .find(window.id())
+    .and_then(|(column, _)| filled_tokens.get(column).copied())
+    .filter(|_| filled_tokens.len() == grid.columns.len());
+
+  let Some(token) = token else {
+    tracing::warn!(
+      "Window is not in a column of the layout `{}`.",
+      layout.spec
+    );
+    return Ok(true);
+  };
+
+  if let ColumnKind::Center { .. } = kinds[token] {
+    tracing::warn!("The center column can't be stacked.");
+    return Ok(true);
+  }
+
+  let new_style = change
+    .next_style(kinds[token].style(), config.value.stacking.default_style);
+  let layout = ColumnLayout {
+    spec: with_token_style(&layout.spec, token, new_style),
+    ..layout
+  };
+
+  workspace
+    .set_assigned_layout(Some(WorkspaceLayout::Columns(layout.clone())));
+  apply_layout(&workspace, &layout, CenterChoice::Keep, state, config)?;
+
+  Ok(true)
+}
+
 /// Assigns a column layout to the workspace and applies it immediately.
-/// The assignment is stored on the workspace and reapplied whenever the
-/// workspace is focused (see `focus_workspace`), until it is unassigned or
-/// the config is reloaded. Runtime assignments are ephemeral; edit
-/// `config.yaml` to persist.
+/// The assignment is stored as the workspace's runtime layout and
+/// reapplied on window changes, and on focus when
+/// `columns_behavior.reapply_on_focus` is set (see `focus_workspace`),
+/// until it is unassigned or the config is reloaded. Runtime assignments
+/// are ephemeral; edit `config.yaml` to persist.
 pub fn assign_columns(
   workspace: &Workspace,
   spec: &str,
@@ -161,51 +249,97 @@ pub fn assign_columns(
     resized_center: None,
   };
 
-  let mut workspace_config = workspace.config();
-  workspace_config.columns = Some(layout.clone());
-  workspace.set_config(workspace_config);
+  workspace
+    .set_assigned_layout(Some(WorkspaceLayout::Columns(layout.clone())));
 
-  apply_layout(workspace, &layout, None, state, config)
+  apply_layout(workspace, &layout, CenterChoice::Focused, state, config)
 }
 
-/// Clears any column layout assigned to the workspace, so switching to it
-/// no longer reapplies a layout. The current arrangement is left
-/// untouched.
+/// Makes dwindle the workspace's runtime layout, so new windows split the
+/// focused window along its longer side. Existing windows stay where they
+/// are. Cleared by `unassign-columns` or a config reload.
+pub fn assign_dwindle(workspace: &Workspace) {
+  workspace.set_assigned_layout(Some(WorkspaceLayout::Dwindle));
+}
+
+/// Clears the layout picked at runtime (columns or dwindle), so the
+/// workspace falls back to its config and the monitor-shape defaults. The
+/// current arrangement is left untouched.
 pub fn unassign_columns(workspace: &Workspace) {
-  let mut workspace_config = workspace.config();
-  workspace_config.columns = None;
-  workspace.set_config(workspace_config);
+  workspace.set_assigned_layout(None);
 }
 
-/// Resolves the columns a workspace should currently use: its own assigned
-/// `columns` if set, otherwise the first `general.default_columns` rule
-/// whose aspect-ratio band contains the workspace's current monitor's
-/// aspect ratio (`width / height`).
+/// Resolves the layout a workspace should currently use. The first of
+/// these that applies wins:
 ///
-/// Returns `None` when the workspace has no assignment and matches no
-/// default rule (or matches an explicit `default`/`none` rule), in which
-/// case the workspace keeps the default tiling. Re-resolved on every
-/// reapply, so a workspace moved to a differently-shaped monitor picks up
-/// that monitor's default.
+/// 1. The layout picked at runtime (`assign-columns`, `assign-dwindle`).
+/// 2. The workspace's own `columns` or `layout` config.
+/// 3. The first `general.default_columns` rule whose aspect-ratio band
+///    contains the current monitor's `width / height`.
+/// 4. `general.default_layout`, where `columns` means plain tiling.
+///
+/// Re-resolved on every reapply, so a workspace moved to a
+/// differently-shaped monitor picks up that monitor's default.
+pub fn effective_layout(
+  workspace: &Workspace,
+  config: &UserConfig,
+) -> anyhow::Result<WorkspaceLayout> {
+  if let Some(layout) = workspace.assigned_layout() {
+    return Ok(layout);
+  }
+
+  let workspace_config = workspace.config();
+  if let Some(columns) = workspace_config.columns {
+    return Ok(WorkspaceLayout::Columns(columns));
+  }
+
+  if let Some(NamedLayout::Dwindle) = workspace_config.layout {
+    return Ok(WorkspaceLayout::Dwindle);
+  }
+
+  if let Some(default_columns) = &config.value.general.default_columns {
+    let monitor_rect =
+      workspace.monitor().context("No monitor.")?.to_rect()?;
+    #[allow(clippy::cast_precision_loss)]
+    let aspect_ratio =
+      monitor_rect.width() as f32 / monitor_rect.height() as f32;
+
+    if let Some(layout) = default_columns.layout_for(aspect_ratio) {
+      return Ok(layout);
+    }
+  }
+
+  Ok(match config.value.general.default_layout {
+    DefaultLayout::Columns => WorkspaceLayout::Plain,
+    DefaultLayout::Dwindle => WorkspaceLayout::Dwindle,
+  })
+}
+
+/// Whether the workspace currently uses the dwindle layout (see
+/// [`effective_layout`]).
+pub fn is_dwindle(
+  workspace: &Workspace,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  Ok(matches!(
+    effective_layout(workspace, config)?,
+    WorkspaceLayout::Dwindle
+  ))
+}
+
+/// Resolves the columns a workspace should currently use (see
+/// [`effective_layout`]).
+///
+/// Returns `None` when the workspace's layout is dwindle or plain tiling,
+/// in which case the columns code leaves its windows alone.
 pub fn effective_columns(
   workspace: &Workspace,
   config: &UserConfig,
 ) -> anyhow::Result<Option<ColumnLayout>> {
-  if let Some(columns) = workspace.config().columns {
-    return Ok(Some(columns));
-  }
-
-  let Some(default_columns) = &config.value.general.default_columns else {
-    return Ok(None);
-  };
-
-  let monitor_rect =
-    workspace.monitor().context("No monitor.")?.to_rect()?;
-  #[allow(clippy::cast_precision_loss)]
-  let aspect_ratio =
-    monitor_rect.width() as f32 / monitor_rect.height() as f32;
-
-  Ok(default_columns.columns_for(aspect_ratio))
+  Ok(match effective_layout(workspace, config)? {
+    WorkspaceLayout::Columns(columns) => Some(columns),
+    WorkspaceLayout::Dwindle | WorkspaceLayout::Plain => None,
+  })
 }
 
 /// Reapplies the workspace's effective columns, if any (see
@@ -214,11 +348,8 @@ pub fn effective_columns(
 /// its layout re-asserts on switch-in. A no-op when nothing resolves or
 /// the workspace has fewer than two tiling windows.
 ///
-/// `preferred_center` pins which window lands in the `C` column; pass
-/// `None` to center the focused window (switch-in, new window), or the
-/// current center (see [`workspace_center_window_id`]) to keep it stable
-/// across a reapply that shouldn't move the center, such as after a side
-/// window closes.
+/// `center` picks which window lands in the `C` column (see
+/// [`CenterChoice`]).
 ///
 /// The `C` column is sized from the columns' stored width, which a manual
 /// resize overrides at runtime (see [`store_center_width`]). Reading
@@ -232,7 +363,7 @@ pub fn effective_columns(
 /// effects.
 pub fn reapply_assigned_columns(
   workspace: &Workspace,
-  preferred_center: Option<Uuid>,
+  center: CenterChoice,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<bool> {
@@ -240,33 +371,34 @@ pub fn reapply_assigned_columns(
     return Ok(false);
   };
 
-  apply_layout(workspace, &columns, preferred_center, state, config)?;
+  apply_layout(workspace, &columns, center, state, config)?;
 
   Ok(true)
 }
 
 /// Reapplies assigned columns after a tiling window moves from `source` to
-/// `target`. The source re-tidies around `source_center` — its center
-/// before the move, captured by the caller so closing the gap doesn't
-/// shift it — and the moved window becomes the center of the target's
-/// layout. A no-op for either workspace that has no assigned columns.
+/// `target`. The source keeps its center, and the moved window becomes
+/// the center of the target's layout. A no-op for either workspace that
+/// has no assigned columns.
 pub fn reapply_columns_after_move(
   source: &Workspace,
-  source_center: Option<Uuid>,
   target: &Workspace,
   moved_window_id: Uuid,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  reapply_assigned_columns(source, source_center, state, config)?;
-  reapply_assigned_columns(target, Some(moved_window_id), state, config)?;
+  reapply_assigned_columns(source, CenterChoice::Keep, state, config)?;
+  reapply_assigned_columns(
+    target,
+    CenterChoice::Window(moved_window_id),
+    state,
+    config,
+  )?;
   Ok(())
 }
 
 /// Id of the window currently in the workspace's center — the top of its
-/// `C` column — if the layout has a center. Capture this
-/// before unmanaging a closing window so a follow-up
-/// `reapply_assigned_columns` can keep that window centered.
+/// `C` column — if the layout has a center.
 pub fn workspace_center_window_id(workspace: &Workspace) -> Option<Uuid> {
   ColumnGrid::read(workspace).center_window_id()
 }
@@ -322,21 +454,17 @@ pub fn workspace_center_rect(workspace: &Workspace) -> Option<Rect> {
 ///
 /// Given the `new_center` a layout is about to install, this records the
 /// window currently in the center (when different) into
-/// `state.last_centered_out`, so pressing `center` on the incoming window
-/// toggles back to the one it displaced — e.g. after a freshly opened
-/// window auto-centers.
+/// the workspace's `last_centered_out`, so pressing `center` on the
+/// incoming window toggles back to the one it displaced — e.g. after a
+/// freshly opened window auto-centers.
 ///
 /// Must be called while the outgoing center is still in place, before the
 /// workspace is rebuilt. A no-op when the center is unchanged or the
 /// workspace has no center yet.
-fn remember_outgoing_center(
-  workspace: &Workspace,
-  new_center: Uuid,
-  state: &mut WmState,
-) {
+fn remember_outgoing_center(workspace: &Workspace, new_center: Uuid) {
   if let Some(previous) = workspace_center_window_id(workspace) {
     if previous != new_center {
-      state.last_centered_out = Some(previous);
+      workspace.set_last_centered_out(Some(previous));
     }
   }
 }
@@ -431,24 +559,32 @@ fn width_basis(workspace: &Workspace) -> anyhow::Result<WidthBasis> {
 /// Records the workspace's current center-column width into its assigned
 /// columns, so a manual resize of the center becomes the width used by
 /// later reapplies (window add/remove, switch-in), even over the spec's
-/// own `C:<width>`. Call this after a user resize; the runtime value lives
-/// on the workspace config and is cleared by assigning a new layout,
-/// config reload or restart.
+/// own `C:<width>`. Call this after a user resize. The width goes into the
+/// runtime layout when one is assigned, else into the workspace config;
+/// either is reset by assigning a new layout, config reload or restart.
 ///
 /// A no-op when the workspace has no assigned columns or no laid-out
 /// center column (fewer than two tiling windows).
 pub fn store_center_width(workspace: &Workspace) {
-  let mut config = workspace.config();
-  let Some(columns) = config.columns.as_mut() else {
-    return;
-  };
-
   let Some(width) = workspace_center_width(workspace) else {
     return;
   };
 
-  columns.resized_center = Some(width);
-  workspace.set_config(config);
+  match workspace.assigned_layout() {
+    Some(WorkspaceLayout::Columns(mut columns)) => {
+      columns.resized_center = Some(width);
+      workspace
+        .set_assigned_layout(Some(WorkspaceLayout::Columns(columns)));
+    }
+    Some(WorkspaceLayout::Dwindle | WorkspaceLayout::Plain) => {}
+    None => {
+      let mut config = workspace.config();
+      if let Some(columns) = config.columns.as_mut() {
+        columns.resized_center = Some(width);
+        workspace.set_config(config);
+      }
+    }
+  }
 }
 
 /// Id of the focused tiling window on the workspace, if any.
@@ -545,6 +681,7 @@ pub fn apply_rotate(
     columns,
     widths: grid.widths,
     center: grid.center,
+    styles: grid.styles,
   }
   .render(workspace, state, config)?;
 
@@ -560,7 +697,7 @@ pub fn apply_rotate(
 /// When the focused window is *not* the center, it swaps into the center
 /// and the old center takes its place; focus follows into the center. When
 /// the focused window *is* the center, it swaps back with the window most
-/// recently phased out of the center (`state.last_centered_out`), so
+/// recently phased out of the center (`Workspace::last_centered_out`), so
 /// pressing `center` repeatedly toggles between two windows. That target
 /// is maintained wherever the center changes — including a freshly opened
 /// window auto-centering (see `remember_outgoing_center`) — so the toggle
@@ -600,7 +737,7 @@ pub fn apply_center(
   // window; if the focused window already is the center, fall back to the
   // last window moved out of the center so `center` toggles between two.
   let partner = if focused_id == center_id {
-    state.last_centered_out.and_then(|id| grid.find(id))
+    workspace.last_centered_out().and_then(|id| grid.find(id))
   } else {
     grid.find(focused_id)
   };
@@ -623,7 +760,7 @@ pub fn apply_center(
 
   // Remember the window pushed out of the center as the next toggle
   // target, and move focus with the window that landed in the center.
-  state.last_centered_out = Some(leaving.id());
+  workspace.set_last_centered_out(Some(leaving.id()));
   focus_container_by_id(&entering.id(), state)?;
 
   Ok(())
@@ -632,15 +769,17 @@ pub fn apply_center(
 /// Moves the focused window one slot within its workspace's assigned
 /// columns grid, returning whether the move was handled here.
 ///
-/// The workspace is treated as columns left-to-right, each a top-to-bottom
-/// stack of windows. Interior moves swap the focused window with a
+/// The workspace is treated as columns left-to-right, each holding windows
+/// tiled top to bottom. Interior moves swap the focused window with a
 /// neighbouring slot: `Up`/`Down` with the window above/below it in its
 /// column, `Left`/`Right` with the nearest window (by row) in the adjacent
-/// column. Swapping keeps every column's window count fixed, so the center
-/// column — a single-window slot — always stays exactly one window: moving
-/// a side window into the center displaces the old center out to the
-/// vacated side slot, and moving the center window out promotes the side
-/// window it swaps with into the center. The result is rendered directly
+/// column. A tabbed column swaps along left/right instead, and up/down
+/// leaves it for the monitor in that direction. Swapping keeps every
+/// column's window count fixed, so the center column — a single-window
+/// slot — always stays exactly one window: moving a side window into the
+/// center displaces the old center out to the vacated side slot, and
+/// moving the center window out promotes the side window it swaps with
+/// into the center. The result is rendered directly
 /// through `ColumnGrid::render`, so the declarative columns stay intact
 /// and the spec is not re-derived from geometry, and focus follows the
 /// moved window.
@@ -683,50 +822,64 @@ pub fn move_window_in_columns(
     return Ok(false);
   };
 
-  match direction {
-    Direction::Up | Direction::Down => {
-      let target_row = match direction {
-        Direction::Up if row > 0 => row - 1,
-        Direction::Down if row + 1 < grid.columns[col].len() => row + 1,
-        // Top/bottom of the column: leave for the workspace of the
-        // monitor stacked in this direction (a no-op when there is none),
-        // re-tidying the columns we leave behind. As with the left/right
-        // edge, this is handled here rather than by the default mover,
-        // which would reparent the window into a new perpendicular split
-        // and break the declarative columns.
-        _ => {
-          move_to_workspace_in_direction(
-            window, direction, state, config,
-          )?;
-          return Ok(true);
-        }
-      };
-      grid.columns[col].swap(row, target_row);
+  // A tabbed column reorders its windows left/right, like i3; any other
+  // column reorders them up/down.
+  let is_tabbed = grid.styles.get(col) == Some(&Some(StackStyle::Tabbed));
+  let is_along_column = matches!(
+    (direction, is_tabbed),
+    (Direction::Up | Direction::Down, false)
+      | (Direction::Left | Direction::Right, true)
+  );
+
+  let target_row = match direction {
+    _ if !is_along_column => None,
+    Direction::Up | Direction::Left => row.checked_sub(1),
+    Direction::Down | Direction::Right => {
+      Some(row + 1).filter(|&next| next < grid.columns[col].len())
     }
-    Direction::Left | Direction::Right => {
-      let target_col = match direction {
-        Direction::Left if col > 0 => col - 1,
-        Direction::Right if col + 1 < grid.columns.len() => col + 1,
-        // Outermost column: leave for the adjacent monitor's workspace in
-        // this direction (a no-op when there is none), which re-tidies the
-        // columns we left behind. Handled here rather than by the default
-        // mover, which would re-column the window inside this workspace
-        // when it has stacked neighbours in its column.
-        _ => {
-          move_to_workspace_in_direction(
-            window, direction, state, config,
-          )?;
-          return Ok(true);
-        }
-      };
-      // Swap with the nearest window in the target column so both columns
-      // keep their window counts — the center stays a single window.
-      let target_row =
-        row.min(grid.columns[target_col].len().saturating_sub(1));
-      let moved = grid.columns[col][row].clone();
-      grid.columns[col][row] =
-        grid.columns[target_col][target_row].clone();
-      grid.columns[target_col][target_row] = moved;
+  };
+
+  if let Some(target_row) = target_row {
+    grid.columns[col].swap(row, target_row);
+  } else {
+    match direction {
+      Direction::Left | Direction::Right => {
+        let target_col = match direction {
+          Direction::Left if col > 0 => col - 1,
+          Direction::Right if col + 1 < grid.columns.len() => col + 1,
+          // Outermost column: leave for the adjacent monitor's workspace
+          // in this direction (a no-op when there is none), which
+          // re-tidies the columns we left behind. Handled here rather
+          // than by the default mover, which would re-column the window
+          // inside this workspace when it has stacked neighbours in its
+          // column.
+          _ => {
+            move_to_workspace_in_direction(
+              window, direction, state, config,
+            )?;
+            return Ok(true);
+          }
+        };
+        // Swap with the nearest window in the target column so both
+        // columns keep their window counts — the center stays a single
+        // window.
+        let target_row =
+          row.min(grid.columns[target_col].len().saturating_sub(1));
+        let moved = grid.columns[col][row].clone();
+        grid.columns[col][row] =
+          grid.columns[target_col][target_row].clone();
+        grid.columns[target_col][target_row] = moved;
+      }
+      // Top/bottom of the column, or up/down out of a tabbed column:
+      // leave for the workspace of the monitor stacked in this direction
+      // (a no-op when there is none), re-tidying the columns we leave
+      // behind. As with the left/right edge, this is handled here rather
+      // than by the default mover, which would reparent the window into a
+      // new perpendicular split and break the declarative columns.
+      Direction::Up | Direction::Down => {
+        move_to_workspace_in_direction(window, direction, state, config)?;
+        return Ok(true);
+      }
     }
   }
 
@@ -739,19 +892,24 @@ pub fn move_window_in_columns(
 #[cfg(test)]
 mod tests {
   use uuid::Uuid;
-  use wm_common::{ColumnBias, ColumnLayout, ParsedConfig};
+  use wm_common::{
+    ColumnBias, ColumnLayout, ParsedConfig, StackStyle, StackStyleArg,
+    WorkspaceLayout,
+  };
   use wm_platform::{Direction, Rect};
 
   use super::{
     apply_center, apply_layout, apply_rotate, assign_columns,
     column_focus_after_close, effective_columns, focused_window_id,
     grid::ColumnGrid, move_window_in_columns, next_columns_layout,
-    reapply_assigned_columns, store_center_width, unassign_columns,
-    workspace_center_window_id,
+    reapply_assigned_columns, set_column_stack_style, store_center_width,
+    unassign_columns, workspace_center_window_id, CenterChoice,
   };
   use crate::{
     commands::{
-      container::{attach_container, focus_container_by_id},
+      container::{
+        attach_container, focus_container_by_id, StackStyleChange,
+      },
       window::unmanage_window,
       workspace::move_workspace_in_direction,
     },
@@ -862,7 +1020,9 @@ mod tests {
       bias: bias.clone(),
       resized_center: None,
     };
-    apply_layout(workspace, &layout, preferred_center, state, config)
+    let center =
+      preferred_center.map_or(CenterChoice::Focused, CenterChoice::Window);
+    apply_layout(workspace, &layout, center, state, config)
   }
 
   /// The number of windows in each column, left-to-right.
@@ -887,8 +1047,14 @@ mod tests {
       let layout =
         next_columns_layout(&workspace, spec, &[0.6], &ColumnBias::Left)
           .unwrap();
-      apply_layout(&workspace, &layout, None, &mut state, &config)
-        .unwrap();
+      apply_layout(
+        &workspace,
+        &layout,
+        CenterChoice::Focused,
+        &mut state,
+        &config,
+      )
+      .unwrap();
       pressed.push(column_counts(&workspace));
     }
 
@@ -933,8 +1099,13 @@ mod tests {
     center.set_tiling_size(0.5);
     store_center_width(&workspace);
 
-    reapply_assigned_columns(&workspace, None, &mut state, &config)
-      .unwrap();
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Focused,
+      &mut state,
+      &config,
+    )
+    .unwrap();
     let width = ColumnGrid::read(&workspace).center_width().unwrap();
     assert!((width - 0.5).abs() < 1e-3, "{width}");
   }
@@ -1177,7 +1348,7 @@ mod tests {
       vec![vec![ids[2], ids[1]], vec![ids[0]], vec![ids[3], ids[4]]]
     );
     assert_eq!(focused_window_id(&workspace), Some(ids[0]));
-    assert_eq!(state.last_centered_out, Some(ids[2]));
+    assert_eq!(workspace.last_centered_out(), Some(ids[2]));
 
     // Focused window is now the center, so `center` toggles it back with
     // the window it displaced.
@@ -1188,7 +1359,7 @@ mod tests {
       vec![vec![ids[0], ids[1]], vec![ids[2]], vec![ids[3], ids[4]]]
     );
     assert_eq!(focused_window_id(&workspace), Some(ids[2]));
-    assert_eq!(state.last_centered_out, Some(ids[0]));
+    assert_eq!(workspace.last_centered_out(), Some(ids[0]));
   }
 
   /// `Up`/`Down` swaps a window with its vertical neighbour in the column.
@@ -1220,6 +1391,49 @@ mod tests {
     assert_eq!(
       id_grid(&workspace),
       vec![vec![ids[1], ids[0]], vec![ids[2]], vec![ids[3], ids[4]]]
+    );
+  }
+
+  /// A tabbed column reorders its windows left/right and swaps with the
+  /// neighbouring column past its last tab; a stacked one uses up/down.
+  #[test]
+  fn tabbed_column_moves_left_and_right() {
+    let (mut state, workspace, windows) = setup(4);
+    let config = config_with_default_columns("C,*/t");
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    apply_columns(
+      &workspace,
+      "C,*/t",
+      0.6,
+      &ColumnBias::Left,
+      Some(ids[0]),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[0]], vec![ids[1], ids[2], ids[3]]]
+    );
+
+    let window = WindowContainer::TilingWindow(windows[1].clone());
+    for direction in [Direction::Right, Direction::Down] {
+      move_window_in_columns(&window, &direction, &mut state, &config)
+        .unwrap();
+    }
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[0]], vec![ids[2], ids[1], ids[3]]]
+    );
+
+    for direction in [Direction::Left, Direction::Left] {
+      move_window_in_columns(&window, &direction, &mut state, &config)
+        .unwrap();
+    }
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[1]], vec![ids[0], ids[2], ids[3]]]
     );
   }
 
@@ -1438,8 +1652,13 @@ mod tests {
 
     // On the ultrawide, the workspace resolves and applies the 3-column
     // layout.
-    reapply_assigned_columns(&workspace, None, &mut state, &config)
-      .unwrap();
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Focused,
+      &mut state,
+      &config,
+    )
+    .unwrap();
     assert_eq!(ColumnGrid::read(&workspace).columns.len(), 3);
 
     // Move it right onto the standard monitor with the real command.
@@ -1527,10 +1746,11 @@ mod tests {
       &config,
     )
     .unwrap();
-    assert!(workspace.config().columns.is_some());
+    assert!(workspace.assigned_layout().is_some());
 
     unassign_columns(&workspace);
-    assert!(workspace.config().columns.is_none());
+    assert!(workspace.assigned_layout().is_none());
+    assert_eq!(effective_columns(&workspace, &config).unwrap(), None);
   }
 
   /// The center window id is the top of the `C` column.
@@ -1581,7 +1801,12 @@ mod tests {
     center.set_tiling_size(0.7);
     store_center_width(&workspace);
 
-    let stored = workspace.config().columns.unwrap().resized_center;
+    let Some(WorkspaceLayout::Columns(stored)) =
+      workspace.assigned_layout()
+    else {
+      panic!("Expected assigned columns.");
+    };
+    let stored = stored.resized_center;
     assert!((stored.unwrap() - 0.7).abs() < 1e-3);
   }
 
@@ -1648,10 +1873,14 @@ mod tests {
     );
 
     for closed in [1, 4] {
-      let center = workspace_center_window_id(&workspace);
       unmanage_window(windows[closed].clone().into(), &mut state).unwrap();
-      reapply_assigned_columns(&workspace, center, &mut state, &config)
-        .unwrap();
+      reapply_assigned_columns(
+        &workspace,
+        CenterChoice::Keep,
+        &mut state,
+        &config,
+      )
+      .unwrap();
     }
 
     assert_eq!(
@@ -1720,5 +1949,204 @@ mod tests {
     assert_eq!(target(3, &neighbor_config), Some(ids[4]));
     assert_eq!(target(0, &neighbor_config), None);
     assert_eq!(target(3, &default_config), None);
+  }
+
+  /// The stack style of each top-level column, left to right.
+  fn column_styles(workspace: &Workspace) -> Vec<Option<StackStyle>> {
+    ColumnGrid::read(workspace).styles
+  }
+
+  /// A stacked column keeps its style as windows open and close, down to
+  /// a single window.
+  #[test]
+  fn stacked_column_survives_open_and_close() {
+    let (mut state, workspace, windows) = setup(5);
+    let config = mock_user_config();
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    assign_columns(
+      &workspace,
+      "*,C,*/t",
+      0.6,
+      &ColumnBias::Left,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(column_counts(&workspace), vec![2, 1, 2]);
+
+    let stacked = ColumnGrid::read(&workspace).columns[2]
+      .iter()
+      .map(CommonGetters::id)
+      .collect::<Vec<_>>();
+
+    for (closed, counts) in
+      stacked.iter().take(2).zip([vec![2, 1, 1], vec![1, 1, 1]])
+    {
+      let index = ids.iter().position(|id| id == closed).unwrap();
+      unmanage_window(windows[index].clone().into(), &mut state).unwrap();
+      reapply_assigned_columns(
+        &workspace,
+        CenterChoice::Keep,
+        &mut state,
+        &config,
+      )
+      .unwrap();
+
+      assert_eq!(column_counts(&workspace), counts);
+      assert_eq!(
+        column_styles(&workspace),
+        vec![None, None, Some(StackStyle::Tabbed)]
+      );
+    }
+
+    let opened = TilingWindow::mock().call();
+    attach_container(&opened.into(), &workspace.clone().into(), None)
+      .unwrap();
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Keep,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    assert_eq!(column_counts(&workspace), vec![2, 1, 1]);
+    assert_eq!(
+      column_styles(&workspace),
+      vec![None, None, Some(StackStyle::Tabbed)]
+    );
+  }
+
+  /// Re-applying an unchanged layout around its current center leaves
+  /// every window in its slot, with or without a stacked column.
+  #[test]
+  fn reapply_keeps_window_order() {
+    for spec in ["*,C,*", "*/t,C,*", "*/s,C,*", "*/h,C,*/t"] {
+      let (mut state, workspace, _) = setup(8);
+      let config = mock_user_config();
+      assign_columns(
+        &workspace,
+        spec,
+        0.6,
+        &ColumnBias::Right,
+        &mut state,
+        &config,
+      )
+      .unwrap();
+
+      let slots = |workspace: &Workspace| {
+        ColumnGrid::read(workspace)
+          .columns
+          .iter()
+          .map(|column| {
+            column.iter().map(CommonGetters::id).collect::<Vec<_>>()
+          })
+          .collect::<Vec<_>>()
+      };
+      let before = slots(&workspace);
+
+      for _ in 0..3 {
+        reapply_assigned_columns(
+          &workspace,
+          CenterChoice::Keep,
+          &mut state,
+          &config,
+        )
+        .unwrap();
+        assert_eq!(slots(&workspace), before, "spec {spec}");
+      }
+    }
+  }
+
+  /// `stack-style` on a columns workspace restyles the window's column in
+  /// the stored spec, and leaves the center alone.
+  #[test]
+  fn stack_style_rewrites_the_column_token() {
+    let (mut state, workspace, windows) = setup(4);
+    let config = mock_user_config();
+
+    assign_columns(
+      &workspace,
+      "*,C,*",
+      0.6,
+      &ColumnBias::Left,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(column_counts(&workspace), vec![2, 1, 1]);
+
+    let grid = ColumnGrid::read(&workspace);
+    let right = grid.columns[2][0].clone();
+    let center = grid.columns[1][0].clone();
+    let assigned_spec =
+      |workspace: &Workspace| match workspace.assigned_layout() {
+        Some(WorkspaceLayout::Columns(layout)) => layout.spec,
+        other => panic!("Unexpected layout {other:?}."),
+      };
+
+    assert!(set_column_stack_style(
+      &right,
+      StackStyleChange::Set(StackStyleArg::Tabbed),
+      &mut state,
+      &config,
+    )
+    .unwrap());
+    assert_eq!(assigned_spec(&workspace), "*,C,*/t");
+    assert_eq!(column_counts(&workspace), vec![2, 1, 1]);
+    assert_eq!(
+      column_styles(&workspace),
+      vec![None, None, Some(StackStyle::Tabbed)]
+    );
+
+    set_column_stack_style(
+      &center,
+      StackStyleChange::Cycle,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(assigned_spec(&workspace), "*,C,*/t");
+
+    set_column_stack_style(
+      &right,
+      StackStyleChange::Cycle,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(assigned_spec(&workspace), "*,C,*/s");
+
+    assert!(windows.iter().all(|window| window.workspace().is_some()));
+  }
+
+  /// `stack-style` on a columns workspace refreshes the focused window's
+  /// border, which depends on its stack's style.
+  #[test]
+  fn stack_style_in_columns_refreshes_the_border() {
+    let (mut state, workspace, _) = setup(3);
+    let config = mock_user_config();
+
+    assign_columns(
+      &workspace,
+      "C,*",
+      0.6,
+      &ColumnBias::Left,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    let side = ColumnGrid::read(&workspace).columns[1][0].clone();
+
+    crate::commands::container::set_stack_style(
+      &side,
+      StackStyleChange::Set(StackStyleArg::Hidden),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    assert!(state.pending_sync.needs_focused_effect_update());
   }
 }

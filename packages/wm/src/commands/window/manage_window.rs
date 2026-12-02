@@ -7,9 +7,11 @@ use wm_platform::{NativeWindow, RectDelta};
 
 use crate::{
   commands::{
-    container::{attach_container, set_focused_descendant},
+    container::{
+      attach_container, set_focused_descendant, stack_insert_target,
+    },
     window::run_window_rules,
-    workspace::{reapply_assigned_columns, workspace_center_window_id},
+    workspace::{reapply_assigned_columns, CenterChoice, DwindleInsert},
   },
   models::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
@@ -88,19 +90,13 @@ pub fn manage_window(
     // slots into the layout. This also covers startup, since every
     // existing window is managed through here. The new window takes the
     // center unless the config keeps the current one.
-    let preferred_center =
-      match config.value.general.columns_behavior.new_window {
-        NewWindowPlacement::Center => None,
-        NewWindowPlacement::Side => workspace_center_window_id(&workspace),
-      };
+    let center = match config.value.general.columns_behavior.new_window {
+      NewWindowPlacement::Center => CenterChoice::Focused,
+      NewWindowPlacement::Side => CenterChoice::Keep,
+    };
 
     if is_tiling
-      && reapply_assigned_columns(
-        &workspace,
-        preferred_center,
-        state,
-        config,
-      )?
+      && reapply_assigned_columns(&workspace, center, state, config)?
     {
       // The reapply rebuilds the workspace subtree, which can shuffle the
       // focus order and leave a displaced window carrying a stale focused
@@ -201,12 +197,37 @@ fn create_window(
   let window_state =
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
 
+  // A new tiling window opened from inside a stack joins that stack,
+  // right after the focused tab.
+  let stack_target = match (&target_parent, &window_state) {
+    (None, WindowState::Tiling) => state
+      .focused_container()
+      .and_then(|focused| stack_insert_target(&focused)),
+    _ => None,
+  };
+
+  // On a dwindle workspace, a new tiling window splits the focused one.
+  let dwindle = match (&target_parent, &window_state, &stack_target) {
+    (None, WindowState::Tiling, None) => {
+      let workspace = state
+        .focused_container()
+        .and_then(|focused| focused.workspace())
+        .context("No focused workspace.")?;
+
+      DwindleInsert::prepare(&workspace, config)?
+    }
+    _ => None,
+  };
+
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, add as a sibling of the focused container.
-  let (target_parent, target_index) = match target_parent {
-    Some(parent) => (parent, 0),
-    None => insertion_target(&window_state, state)?,
-  };
+  let (target_parent, target_index) =
+    match (target_parent, stack_target, &dwindle) {
+      (Some(parent), _, _) => (parent, 0),
+      (None, Some(stack_target), _) => stack_target,
+      (None, None, Some(dwindle)) => dwindle.target(),
+      (None, None, None) => insertion_target(&window_state, state)?,
+    };
 
   let target_workspace =
     target_parent.workspace().context("No target workspace.")?;
@@ -279,6 +300,11 @@ fn create_window(
     &target_parent,
     Some(target_index),
   )?;
+
+  if let Some(dwindle) = &dwindle {
+    let container: Container = window_container.clone().into();
+    dwindle.finish(&container.as_tiling_container()?);
+  }
 
   // The OS might spawn the window on a different monitor to the target
   // parent, so adjustments might need to be made because of DPI.

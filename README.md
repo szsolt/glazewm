@@ -265,14 +265,16 @@ Columns turn a workspace into a **centered-focus layout**: the focused window si
 A column `spec` is a comma-separated, left-to-right list of columns. Each token is one column:
 
 - `C` — the wide **center** column, holding the focused window. Optional, but at most one: include a `C` for a centered-focus layout, or leave it out (e.g. `*,*`, `2,2`) for plain **equal-width columns** where no window is privileged and `center` is ignored.
-- a **number** (`1`, `2`, `3`, …) — a *fixed* stack holding exactly that many windows.
-- `*` — a *flexible* stack that shares out whatever windows the fixed columns don't take, split evenly across all `*` columns.
+- a **number** (`1`, `2`, `3`, …) — a *fixed* column holding exactly that many windows, tiled top to bottom.
+- `*` — a *flexible* column that shares out whatever windows the fixed columns don't take, split evenly across all `*` columns.
 
 Any column can take a `:<width>` suffix:
 
 - A bare number on a number or `*` is a **weight** (e.g. `1:2`, `*:0.5`), its share of the leftover width relative to the other weighted columns. Without a suffix, the weight is `1`.
 - A `%` or `px` value sets the width outright (e.g. `*:30%`, `1:400px`). Pixels scale with the monitor's DPI and include the gaps.
 - On `C`, only `%` (10%–99%) or `px` is allowed (e.g. `C:45%`, `C:900px`). This overrides `center`.
+
+A number or `*` column can also be **stacked** with a `/t` (tabbed), `/s` (stacked) or `/h` (hidden) suffix, written before any width (e.g. `*/t`, `2/s:30%`). A stacked column shows one window at a time (see [Stacking](#config-stacking)). Stacking a column doesn't change how many windows it gets, so restyling it never moves windows between columns. `C` can't be stacked.
 
 Columns fill left-to-right. Say you have six windows open (one focused, five others):
 
@@ -283,11 +285,11 @@ Columns fill left-to-right. Say you have six windows open (one focused, five oth
 | `C,*,*` | **center** \| flexible \| flexible | `C \| 3 \| 2` — center on the left, the other five split across two columns. |
 | `C,2,*` | **center** \| fixed 2 \| flexible | `C \| 2 \| 3` — center, then a fixed pair, then everything else. |
 
-If the fixed columns can't hold every window and there's no `*` to absorb the rest, the extra windows stack onto the last column so none are dropped.
+If the fixed columns can't hold every window and there's no `*` to absorb the rest, the extra windows go into the last column so none are dropped.
 
-**Column widths.** The center column is as wide as its `C:<width>`, or else `center` (a fraction of the workspace, `0.1`–`0.99`, default `0.6`). Columns with a `%` or `px` width take theirs next. The rest of the width is split among the other columns **by weight**, no matter how many windows each one stacks. If the set widths add up to more than the workspace, they shrink to fit, the weighted columns get nothing, and a warning is logged. With the default weights, `C,*,*` at `center: 0.6` gives a 60% center and two 20% columns. With weights, `*,C,1:2` gives a 60% center, a 13.3% stack on the left and a 26.7% window on the right — a second big window beside the one you work in. Without a `C`, the weights split the whole width: `*,1:3,1:3,*` gives two 37.5% windows in the middle with 12.5% stacks either side. Within a column, the stacked windows share its height evenly. A manual resize of the center column sticks across window changes until you change the layout or reload the config.
+**Column widths.** The center column is as wide as its `C:<width>`, or else `center` (a fraction of the workspace, `0.1`–`0.99`, default `0.6`). Columns with a `%` or `px` width take theirs next. The rest of the width is split among the other columns **by weight**, no matter how many windows each one holds. If the set widths add up to more than the workspace, they shrink to fit, the weighted columns get nothing, and a warning is logged. With the default weights, `C,*,*` at `center: 0.6` gives a 60% center and two 20% columns. With weights, `*,C,1:2` gives a 60% center, a 13.3% column on the left and a 26.7% window on the right — a second big window beside the one you work in. Without a `C`, the weights split the whole width: `*,1:3,1:3,*` gives two 37.5% windows in the middle with 12.5% columns either side. Within a column, the windows share its height evenly. A manual resize of the center column sticks across window changes until you change the layout or reload the config.
 
-**Per-workspace layout.** A workspace can pin its own layout via the `columns` property, reapplied automatically whenever the workspace is focused or its windows change:
+**Per-workspace layout.** A workspace can pin its own layout via the `columns` property, reapplied whenever its windows change (and on focus with `reapply_on_focus: true`):
 
 ```yaml
 workspaces:
@@ -308,16 +310,35 @@ workspaces:
 ```yaml
 general:
   default_columns:
-    # Ultrawide (~21:9 and wider): center flanked by two stacks.
+    # Ultrawide (~21:9 and wider): center flanked by two columns.
     - min_aspect_ratio: 2.1
       spec: "*,C,*"
       center: 0.5
-    # Standard widescreen (~16:9): center with a single side stack.
+    # Standard widescreen (~16:9): center with a single side column.
     - min_aspect_ratio: 1.5
       spec: "C,*"
       bias: "right"
     # Anything narrower: normal tiling.
     - spec: default
+```
+
+**Dwindle.** On a dwindle workspace each new tiling window splits the focused window in half along its longer side, like i3 with `autotiling`: the first window fills the screen, the second takes the right half, the third the bottom of that half, and so on. Moving a window to the workspace or switching a floating window back to tiling places it the same way; drag-and-drop still drops it where you let go. Closing a window gives its space back to the window it was split from. Dwindle doesn't move windows that are already open, and `columns` (with no spec), `center` and `rotate` do nothing on a dwindle workspace.
+
+A workspace picks its layout from the first of these that applies: a layout picked with a key (`assign-columns`, `assign-dwindle`), the workspace's own `columns` or `layout`, the first matching `default_columns` rule, then `general.default_layout`. A rule or workspace sets either a columns `spec` or `layout: dwindle`, never both. `spec: default` still means normal tiling, so it is how you opt one monitor shape out of a dwindle default.
+
+```yaml
+general:
+  # `columns` (the default) tiles normally where no spec applies; `dwindle` dwindles there.
+  default_layout: columns
+  default_columns:
+    - min_aspect_ratio: 2.1
+      spec: "*,C,*"
+    - min_aspect_ratio: 1.5
+      layout: dwindle
+
+workspaces:
+  - name: "7"
+    layout: dwindle
 ```
 
 **Behavior.** `general.columns_behavior` tunes how layouts react to windows and workspace switches. The defaults are shown below.
@@ -329,8 +350,8 @@ general:
     new_window: "center"
     # `last_focused` or `neighbor` (next window in the column, else the nearest column).
     focus_after_close: "last_focused"
-    # `false` keeps a workspace's layout as you left it when switching back.
-    reapply_on_focus: true
+    # `true` re-applies the layout around its current center when switching back.
+    reapply_on_focus: false
 ```
 
 **Commands.** Bind these in the `keybindings` section:
@@ -339,11 +360,39 @@ general:
 | --- | --- |
 | `columns [<spec>[;<spec>...]] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Apply a one-shot layout to the focused workspace. Bare `columns` re-asserts the assigned layout; with no assignment it defaults to `*,C,*`. A `;` list of specs (e.g. `*,C:70%,*;1:3,C:45%,*`) or multiple `--center` values (e.g. `0.7,0.99`) cycle on each invocation, but not both at once. If the workspace has an assigned layout or a matching `default_columns` rule, that layout comes back on the next window open or close; bind `assign-columns` to keep the layout instead. |
 | `assign-columns [<spec>[;<spec>...]] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Assign a persistent layout to the focused workspace (equivalent to setting `columns` in the config). A list cycles as with `columns`, and the chosen layout is the one assigned. |
-| `unassign-columns` | Clear the workspace's assigned layout. The windows stay where they are; later window changes follow `default_columns`, or normal tiling when no rule matches. Run `columns` afterwards to apply the default right away. |
+| `assign-dwindle` | Make the focused workspace dwindle until `unassign-columns` or a config reload. Windows already open stay where they are; new ones dwindle. |
+| `unassign-columns` | Clear the layout picked with `assign-columns` or `assign-dwindle`. The windows stay where they are; later window changes follow the workspace's config, then `default_columns`, then `default_layout`. Run `columns` afterwards to apply the default right away. |
 | `center` | Swap the focused window into the center column. Running it again swaps the previous center back. |
 | `rotate [--ccw]` | Rotate windows through the columns by one slot, preserving the layout shape. `--ccw` rotates counter-clockwise. |
 
-Within a columns layout, `move` in a direction is grid-aware — it shifts the focused window between columns and stacks rather than breaking the layout.
+Within a columns layout, `move` in a direction is grid-aware — it shifts the focused window between and within columns rather than breaking the layout.
+
+### Config: Stacking
+
+A stack shows only one of its windows at a time, like i3's tabbed and stacked layouts. It comes in three styles:
+
+- `tabbed` — one row of titles side by side above the window.
+- `stacked` — one full-width title row per window above the window.
+- `hidden` — no titles. While focused, the visible window's border uses `hidden_border_color`, so you can tell more windows are behind it.
+
+The active title uses `window_effects.focused_window.border.color` (dimmed when the stack isn't focused). Clicking a title focuses that window. When a window in an inactive tab flashes its taskbar button, for example a terminal ringing its bell, its title turns `attention_color` until you focus it. Windows Terminal only flashes on a bell when its profile sets `"bellStyle": ["audible", "taskbar"]`. Like in i3, `focus` and `move` left/right switch between the windows of a tabbed stack, and up/down between those of a stacked or hidden one. Outside a columns layout, a new window opened in a stack joins it right after the focused one. Titles are drawn on Windows only; on macOS a stack works the same but shows no titles.
+
+```yaml
+stacking:
+  # Style used by `stack-style` with no argument, and the first `--cycle` step.
+  default_style: tabbed
+  # Background of the titles that aren't active.
+  inactive_color: "#303030"
+  # Background of a title whose window asked for attention.
+  attention_color: "#a83232"
+  # Border of the focused window in a hidden-style stack.
+  hidden_border_color: "#ff8800"
+```
+
+| Command | Description |
+| --- | --- |
+| `stack-style [split\|tabbed\|stacked\|hidden]` | Stack the focused window's split in the given style, or `split` to turn stacking off. With no argument, uses `default_style`. A window directly under the workspace gets wrapped in a new split first. On a columns workspace, this restyles the focused window's column in the layout's spec instead. |
+| `stack-style --cycle` | Move to the next style: from split to `stacking.default_style`, then on through tabbed, stacked, hidden and back to split. |
 
 ### Config: Window rules
 

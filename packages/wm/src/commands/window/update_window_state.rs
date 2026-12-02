@@ -3,8 +3,15 @@ use tracing::{info, warn};
 use wm_common::WindowState;
 
 use crate::{
-  commands::container::{
-    move_container_within_tree, replace_container, resize_tiling_container,
+  commands::{
+    container::{
+      move_container_within_tree, replace_container,
+      resize_tiling_container,
+    },
+    workspace::{
+      flatten_dwindle_leftovers, reapply_assigned_columns, CenterChoice,
+      DwindleInsert,
+    },
   },
   models::{Container, InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
@@ -31,7 +38,7 @@ pub fn update_window_state(
 
   match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),
-    _ => set_non_tiling(window, target_state, state),
+    _ => set_non_tiling(window, target_state, state, config),
   }
 }
 
@@ -49,9 +56,15 @@ fn set_tiling(
   let workspace =
     window.workspace().context("Window has no workspace.")?;
 
+  // On a dwindle workspace the window splits the focused tiling window
+  // instead of going back to where it was.
+  let dwindle = DwindleInsert::prepare(&workspace, config)?;
+
   // Check whether insertion target is still valid.
-  let insertion_target =
-    window.insertion_target().filter(|insertion_target| {
+  let insertion_target = window
+    .insertion_target()
+    .filter(|_| dwindle.is_none())
+    .filter(|insertion_target| {
       insertion_target
         .target_parent
         .workspace()
@@ -61,13 +74,16 @@ fn set_tiling(
   // Get the position in the tree to insert the new tiling window. This
   // will be the window's previous tiling position if it has one, or
   // instead beside the last focused tiling window in the workspace.
-  let (target_parent, target_index) = insertion_target
+  let (target_parent, target_index) = dwindle
     .as_ref()
-    .map(|insertion_target| {
-      (
-        insertion_target.target_parent.clone(),
-        insertion_target.target_index,
-      )
+    .map(DwindleInsert::target)
+    .or_else(|| {
+      insertion_target.as_ref().map(|insertion_target| {
+        (
+          insertion_target.target_parent.clone(),
+          insertion_target.target_index,
+        )
+      })
     })
     // Fallback to the last focused tiling window within the workspace.
     .or_else(|| {
@@ -96,6 +112,10 @@ fn set_tiling(
     state,
   )?;
 
+  if let Some(dwindle) = &dwindle {
+    dwindle.finish(&tiling_window.clone().into());
+  }
+
   #[allow(clippy::cast_precision_loss)]
   if let Some(insertion_target) = &insertion_target {
     let size_scale = (insertion_target.prev_sibling_count + 1) as f32
@@ -111,7 +131,17 @@ fn set_tiling(
   state
     .pending_sync
     .queue_containers_to_redraw(target_parent.tiling_children())
-    .queue_workspace_to_reorder(workspace);
+    .queue_workspace_to_reorder(workspace.clone());
+
+  // Mid-drag the drop handler re-applies the columns itself.
+  if window.active_drag().is_none() {
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Keep,
+      state,
+      config,
+    )?;
+  }
 
   Ok(tiling_window.into())
 }
@@ -122,6 +152,7 @@ fn set_non_tiling(
   window: WindowContainer,
   target_state: WindowState,
   state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<WindowContainer> {
   // A window can only be updated to a minimized state if it is
   // natively minimized.
@@ -190,6 +221,18 @@ fn set_non_tiling(
         &workspace.clone().into(),
         window.index(),
       )?;
+
+      // Skipped mid-drag: the drag handler flattens the parent itself and
+      // the window may be dropped back into it.
+      if non_tiling_window.active_drag().is_none() {
+        flatten_dwindle_leftovers(&workspace, config)?;
+        reapply_assigned_columns(
+          &workspace,
+          CenterChoice::Keep,
+          state,
+          config,
+        )?;
+      }
 
       state
         .pending_sync

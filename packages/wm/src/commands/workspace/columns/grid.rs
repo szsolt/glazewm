@@ -2,7 +2,7 @@
 //! and the flat column grid the column commands manipulate.
 
 use uuid::Uuid;
-use wm_common::TilingDirection;
+use wm_common::{StackStyle, TilingDirection};
 
 use super::spec::ColumnShape;
 use crate::{
@@ -36,6 +36,10 @@ pub(super) struct ColumnGrid {
 
   /// Index of the `C` column, or `None` for a layout without a center.
   pub center: Option<usize>,
+
+  /// Stack style of each column, index-aligned with `columns`. `None`
+  /// leaves the column a plain vertical split.
+  pub styles: Vec<Option<StackStyle>>,
 }
 
 impl ColumnGrid {
@@ -49,15 +53,18 @@ impl ColumnGrid {
   pub fn read(workspace: &Workspace) -> Self {
     let mut columns: Vec<Vec<TilingWindow>> = Vec::new();
     let mut widths: Vec<f32> = Vec::new();
+    let mut styles: Vec<Option<StackStyle>> = Vec::new();
 
     for child in workspace.tiling_children() {
       match child {
         TilingContainer::TilingWindow(window) => {
           widths.push(window.tiling_size());
+          styles.push(None);
           columns.push(vec![window]);
         }
         TilingContainer::Split(split) => {
           widths.push(split.tiling_size());
+          styles.push(split.stack_style());
           columns.push(
             split
               .descendants()
@@ -82,6 +89,7 @@ impl ColumnGrid {
       columns,
       widths,
       center,
+      styles,
     }
   }
 
@@ -148,7 +156,8 @@ impl ColumnGrid {
   }
 
   /// Rebuilds `workspace` into these columns (left-to-right), sized to
-  /// their widths. Empty columns are dropped and widths renormalised.
+  /// their widths and stacked in their styles. Empty columns are dropped
+  /// and widths renormalised.
   /// Records the center column's top window on the workspace.
   ///
   /// Uses only the existing tree primitives — `move_container_within_tree`
@@ -167,10 +176,14 @@ impl ColumnGrid {
     // Drop empty columns, pairing each surviving column with its width.
     let mut cols: Vec<Vec<TilingWindow>> = Vec::new();
     let mut fracs: Vec<f32> = Vec::new();
-    for (column, width) in self.columns.into_iter().zip(self.widths) {
+    let mut styles: Vec<Option<StackStyle>> = Vec::new();
+    for ((column, width), style) in
+      self.columns.into_iter().zip(self.widths).zip(self.styles)
+    {
       if !column.is_empty() {
         cols.push(column);
         fracs.push(width);
+        styles.push(style);
       }
     }
 
@@ -202,11 +215,11 @@ impl ColumnGrid {
       )?;
     }
 
-    // Phase 2: wrap each multi-window column into a vertical split. A
-    // single window column already sits directly under the workspace.
+    // Phase 2: wrap every column into a vertical split, except a single
+    // unstacked window, which already sits directly under the workspace.
     let mut column_entities: Vec<Container> = Vec::new();
-    for column in &cols {
-      if column.len() == 1 {
+    for (column, style) in cols.iter().zip(&styles) {
+      if column.len() == 1 && style.is_none() {
         column_entities.push(column[0].clone().into());
         continue;
       }
@@ -222,6 +235,7 @@ impl ColumnGrid {
         .collect::<Vec<TilingContainer>>();
 
       wrap_in_split_container(&split, &workspace_container, &children)?;
+      split.set_stack_style(*style);
 
       // Even split between the column's rows.
       let row_size = 1.0 / column.len() as f32;

@@ -4,7 +4,10 @@ use wm_platform::{
   RectDelta,
 };
 
-use crate::app_command::{ColumnBias, InvokeCommand};
+use crate::{
+  app_command::{ColumnBias, InvokeCommand},
+  StackStyle,
+};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
@@ -13,6 +16,7 @@ pub struct ParsedConfig {
   pub gaps: GapsConfig,
   pub general: GeneralConfig,
   pub keybindings: Vec<KeybindingConfig>,
+  pub stacking: StackingConfig,
   pub window_behavior: WindowBehaviorConfig,
   pub window_effects: WindowEffectsConfig,
   pub window_rules: Vec<WindowRuleConfig>,
@@ -103,6 +107,10 @@ pub struct GeneralConfig {
   #[serde(default)]
   pub default_columns: Option<DefaultColumns>,
 
+  /// Layout for workspaces that no runtime choice, workspace config or
+  /// `default_columns` rule decides.
+  pub default_layout: DefaultLayout,
+
   /// How column layouts react to windows opening, closing, and workspace
   /// switches.
   pub columns_behavior: ColumnsBehaviorConfig,
@@ -129,12 +137,13 @@ impl Default for GeneralConfig {
       },
       show_all_in_taskbar: false,
       default_columns: None,
+      default_layout: DefaultLayout::default(),
       columns_behavior: ColumnsBehaviorConfig::default(),
     }
   }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct ColumnsBehaviorConfig {
   /// Where a newly opened window goes in a column layout.
@@ -144,20 +153,9 @@ pub struct ColumnsBehaviorConfig {
   /// closes.
   pub focus_after_close: FocusAfterClose,
 
-  /// Whether switching to a workspace re-applies its column layout, which
-  /// re-centers its last focused window. When `false`, the layout is kept
-  /// as it was left.
+  /// Whether switching to a workspace re-applies its column layout around
+  /// its current center. When `false`, the layout is kept as it was left.
   pub reapply_on_focus: bool,
-}
-
-impl Default for ColumnsBehaviorConfig {
-  fn default() -> Self {
-    ColumnsBehaviorConfig {
-      new_window: NewWindowPlacement::default(),
-      focus_after_close: FocusAfterClose::default(),
-      reapply_on_focus: true,
-    }
-  }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -282,6 +280,50 @@ impl Default for FullscreenStateConfig {
     FullscreenStateConfig {
       maximized: true,
       shown_on_top: false,
+    }
+  }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct StackingConfig {
+  /// Style used by `stack-style` without an argument, and by the first
+  /// `--cycle` step.
+  pub default_style: StackStyle,
+
+  /// Background of the inactive titles in a stack's title strip.
+  pub inactive_color: Color,
+
+  /// Background of an inactive title whose window asked for attention,
+  /// e.g. a terminal ringing its bell.
+  pub attention_color: Color,
+
+  /// Border color of the visible window in a hidden-style stack.
+  pub hidden_border_color: Color,
+}
+
+impl Default for StackingConfig {
+  fn default() -> Self {
+    StackingConfig {
+      default_style: StackStyle::Tabbed,
+      inactive_color: Color {
+        r: 48,
+        g: 48,
+        b: 48,
+        a: 255,
+      },
+      attention_color: Color {
+        r: 168,
+        g: 50,
+        b: 50,
+        a: 255,
+      },
+      hidden_border_color: Color {
+        r: 255,
+        g: 136,
+        b: 0,
+        a: 255,
+      },
     }
   }
 }
@@ -450,6 +492,11 @@ pub struct WorkspaceConfig {
   /// bias }`).
   #[serde(default)]
   pub columns: Option<ColumnLayout>,
+
+  /// A layout named instead of `columns` (e.g. `layout: dwindle`).
+  /// Setting both is a config error.
+  #[serde(default)]
+  pub layout: Option<NamedLayout>,
 }
 
 /// A `columns` layout assigned to a workspace. Applied on focus and
@@ -511,6 +558,41 @@ impl<'de> Deserialize<'de> for ColumnLayout {
   }
 }
 
+/// Layout a workspace uses when nothing more specific picks one
+/// (`general.default_layout`).
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultLayout {
+  /// The matching `default_columns` rule, or plain tiling when none
+  /// applies.
+  #[default]
+  Columns,
+  /// Each new window splits the focused window along its longer side.
+  Dwindle,
+}
+
+/// A layout that a workspace or a `default_columns` rule names with
+/// `layout:` instead of a column `spec`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamedLayout {
+  Dwindle,
+}
+
+/// The layout a workspace resolves to.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkspaceLayout {
+  /// A column layout.
+  Columns(ColumnLayout),
+  /// Each new window splits the focused window along its longer side.
+  Dwindle,
+  /// Default tiling: a new window opens beside the focused one.
+  Plain,
+}
+
 /// A monitor-shape-gated default column layout, applied to any workspace
 /// that has no `columns:` of its own. The layout is the first rule whose
 /// aspect-ratio band contains the workspace's current monitor's aspect
@@ -529,27 +611,26 @@ pub struct DefaultColumns {
 /// `min_aspect_ratio` (inclusive) and `max_aspect_ratio` (exclusive) bound
 /// the monitor aspect ratios (`width / height`, so landscape > 1) the rule
 /// matches; either or both may be omitted for an open-ended or catch-all
-/// rule. `columns` is the layout applied when the rule matches, or `None`
-/// to explicitly keep default tiling for the band (spec `default`/`none`).
+/// rule. `layout` is what the rule applies when it matches: a column
+/// layout from `spec`, dwindle from `layout: dwindle`, or plain tiling
+/// from the `default`/`none` spec.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all(serialize = "camelCase"))]
 pub struct DefaultColumnsRule {
   pub min_aspect_ratio: Option<f32>,
   pub max_aspect_ratio: Option<f32>,
-  pub columns: Option<ColumnLayout>,
+  pub layout: WorkspaceLayout,
 }
 
 impl DefaultColumns {
-  /// The columns to apply on a monitor of the given `aspect_ratio`
-  /// (`width / height`): the first rule whose band contains it, resolved
-  /// to its columns.
+  /// The layout of the first rule whose band contains `aspect_ratio`
+  /// (`width / height`).
   ///
-  /// Returns `None` when no rule matches, or the matched rule is an
-  /// explicit `default`/`none` — both meaning "keep default tiling". A
-  /// rule matches when `aspect_ratio` is `>= min_aspect_ratio` (when set)
-  /// and `< max_aspect_ratio` (when set).
+  /// Returns `None` when no rule matches. A rule matches when
+  /// `aspect_ratio` is `>= min_aspect_ratio` (when set) and
+  /// `< max_aspect_ratio` (when set).
   #[must_use]
-  pub fn columns_for(&self, aspect_ratio: f32) -> Option<ColumnLayout> {
+  pub fn layout_for(&self, aspect_ratio: f32) -> Option<WorkspaceLayout> {
     self
       .rules
       .iter()
@@ -557,7 +638,7 @@ impl DefaultColumns {
         rule.min_aspect_ratio.is_none_or(|min| aspect_ratio >= min)
           && rule.max_aspect_ratio.is_none_or(|max| aspect_ratio < max)
       })
-      .and_then(|rule| rule.columns.clone())
+      .map(|rule| rule.layout.clone())
   }
 }
 
@@ -574,7 +655,10 @@ impl<'de> Deserialize<'de> for DefaultColumns {
       min_aspect_ratio: Option<f32>,
       #[serde(default)]
       max_aspect_ratio: Option<f32>,
-      spec: String,
+      #[serde(default)]
+      spec: Option<String>,
+      #[serde(default)]
+      layout: Option<NamedLayout>,
       #[serde(default = "default_columns_center")]
       center: f32,
       #[serde(default)]
@@ -590,7 +674,7 @@ impl<'de> Deserialize<'de> for DefaultColumns {
     }
 
     /// Converts a raw rule into a validated [`DefaultColumnsRule`],
-    /// mapping the `default`/`none` spec sentinel to no columns.
+    /// mapping the `default`/`none` spec sentinel to plain tiling.
     fn build_rule<E: serde::de::Error>(
       raw: RawRule,
     ) -> Result<DefaultColumnsRule, E> {
@@ -616,24 +700,39 @@ impl<'de> Deserialize<'de> for DefaultColumns {
         }
       }
 
-      let columns = if matches!(
-        raw.spec.to_lowercase().as_str(),
-        "default" | "none"
-      ) {
-        None
-      } else {
-        Some(ColumnLayout {
-          spec: raw.spec,
+      let layout = match (raw.spec, raw.layout) {
+        (Some(_), Some(_)) => {
+          return Err(E::custom(
+            "A `default_columns` rule takes either `spec` or `layout`, \
+             not both.",
+          ));
+        }
+        (None, None) => {
+          return Err(E::custom(
+            "A `default_columns` rule needs a `spec` or a `layout`.",
+          ));
+        }
+        (None, Some(NamedLayout::Dwindle)) => WorkspaceLayout::Dwindle,
+        (Some(spec), None)
+          if matches!(
+            spec.to_lowercase().as_str(),
+            "default" | "none"
+          ) =>
+        {
+          WorkspaceLayout::Plain
+        }
+        (Some(spec), None) => WorkspaceLayout::Columns(ColumnLayout {
+          spec,
           center: raw.center,
           bias: raw.bias,
           resized_center: None,
-        })
+        }),
       };
 
       Ok(DefaultColumnsRule {
         min_aspect_ratio: raw.min_aspect_ratio,
         max_aspect_ratio: raw.max_aspect_ratio,
-        columns,
+        layout,
       })
     }
 
@@ -641,7 +740,8 @@ impl<'de> Deserialize<'de> for DefaultColumns {
       Raw::Spec(spec) => vec![RawRule {
         min_aspect_ratio: None,
         max_aspect_ratio: None,
-        spec,
+        spec: Some(spec),
+        layout: None,
         center: default_columns_center(),
         bias: ColumnBias::default(),
       }],
@@ -746,7 +846,10 @@ where
 
 #[cfg(test)]
 mod tests {
-  use super::{ColumnBias, DefaultColumns};
+  use super::{
+    ColumnBias, DefaultColumns, DefaultLayout, GeneralConfig,
+    WorkspaceConfig, WorkspaceLayout,
+  };
 
   fn parse(yaml: &str) -> DefaultColumns {
     serde_yaml::from_str(yaml).expect("valid default_columns")
@@ -760,7 +863,9 @@ mod tests {
     let rule = &parsed.rules[0];
     assert_eq!(rule.min_aspect_ratio, None);
     assert_eq!(rule.max_aspect_ratio, None);
-    let assignment = rule.columns.as_ref().expect("columns");
+    let WorkspaceLayout::Columns(assignment) = &rule.layout else {
+      panic!("expected columns");
+    };
     assert_eq!(assignment.spec, "*,C,*");
     assert_eq!(assignment.bias, ColumnBias::Left);
   }
@@ -770,7 +875,10 @@ mod tests {
     let parsed = parse("{ spec: \"C,*\", center: 0.5, bias: right }");
 
     assert_eq!(parsed.rules.len(), 1);
-    let assignment = parsed.rules[0].columns.as_ref().expect("columns");
+    let WorkspaceLayout::Columns(assignment) = &parsed.rules[0].layout
+    else {
+      panic!("expected columns");
+    };
     assert_eq!(assignment.spec, "C,*");
     assert!((assignment.center - 0.5).abs() < f32::EPSILON);
     assert_eq!(assignment.bias, ColumnBias::Right);
@@ -790,10 +898,16 @@ mod tests {
 
     assert_eq!(parsed.rules.len(), 3);
     assert_eq!(parsed.rules[0].min_aspect_ratio, Some(2.0));
-    assert!(parsed.rules[0].columns.is_some());
+    assert!(matches!(
+      parsed.rules[0].layout,
+      WorkspaceLayout::Columns(_)
+    ));
     // `default` is an explicit "keep default tiling" band.
-    assert!(parsed.rules[1].columns.is_none());
-    assert!(parsed.rules[2].columns.is_some());
+    assert_eq!(parsed.rules[1].layout, WorkspaceLayout::Plain);
+    assert!(matches!(
+      parsed.rules[2].layout,
+      WorkspaceLayout::Columns(_)
+    ));
   }
 
   #[test]
@@ -821,17 +935,11 @@ mod tests {
     );
 
     // Ultrawide → first rule.
-    assert_eq!(
-      parsed.columns_for(2.37).map(|s| s.spec),
-      Some("ultrawide".to_string())
-    );
+    assert_eq!(spec_for(&parsed, 2.37), Some("ultrawide".to_string()));
     // ~16:9 → second rule (first doesn't match).
-    assert_eq!(
-      parsed.columns_for(1.78).map(|s| s.spec),
-      Some("wide".to_string())
-    );
+    assert_eq!(spec_for(&parsed, 1.78), Some("wide".to_string()));
     // 4:3 → no rule matches → default tiling.
-    assert_eq!(parsed.columns_for(1.33).map(|s| s.spec), None);
+    assert_eq!(spec_for(&parsed, 1.33), None);
   }
 
   #[test]
@@ -844,10 +952,10 @@ mod tests {
       ",
     );
 
-    assert!(parsed.columns_for(1.5).is_some(), "min is inclusive");
-    assert!(parsed.columns_for(1.99).is_some(), "inside band");
-    assert!(parsed.columns_for(2.0).is_none(), "max is exclusive");
-    assert!(parsed.columns_for(1.49).is_none(), "below band");
+    assert!(spec_for(&parsed, 1.5).is_some(), "min is inclusive");
+    assert!(spec_for(&parsed, 1.99).is_some(), "inside band");
+    assert!(spec_for(&parsed, 2.0).is_none(), "max is exclusive");
+    assert!(spec_for(&parsed, 1.49).is_none(), "below band");
   }
 
   #[test]
@@ -860,6 +968,65 @@ mod tests {
     );
 
     // The band matches, but resolves to default tiling.
-    assert!(parsed.columns_for(1.78).is_none());
+    assert_eq!(parsed.layout_for(1.78), Some(WorkspaceLayout::Plain));
+  }
+
+  #[test]
+  fn layout_rule_picks_dwindle() {
+    let parsed = parse(
+      "
+      - min_aspect_ratio: 2.0
+        spec: \"*,C,*\"
+      - min_aspect_ratio: 1.4
+        layout: dwindle
+      ",
+    );
+
+    assert_eq!(parsed.layout_for(1.78), Some(WorkspaceLayout::Dwindle));
+    assert_eq!(spec_for(&parsed, 2.37), Some("*,C,*".to_string()));
+  }
+
+  #[test]
+  fn rejects_rule_with_spec_and_layout() {
+    let result: Result<DefaultColumns, _> =
+      serde_yaml::from_str("- spec: \"C\"\n  layout: dwindle\n");
+
+    assert!(result.is_err());
+  }
+
+  #[test]
+  fn rejects_rule_without_spec_or_layout() {
+    let result: Result<DefaultColumns, _> =
+      serde_yaml::from_str("- min_aspect_ratio: 1.4\n");
+
+    assert!(result.is_err());
+  }
+
+  #[test]
+  fn workspace_layout_rejects_columns_name() {
+    let result: Result<WorkspaceConfig, _> =
+      serde_yaml::from_str("name: \"1\"\nlayout: columns\n");
+
+    assert!(result.is_err());
+  }
+
+  #[test]
+  fn default_layout_parses_dwindle() {
+    let general: GeneralConfig =
+      serde_yaml::from_str("default_layout: dwindle\n").unwrap();
+
+    assert_eq!(general.default_layout, DefaultLayout::Dwindle);
+  }
+
+  /// Column spec of the rule matching `aspect_ratio`, if it is a column
+  /// layout.
+  fn spec_for(
+    parsed: &DefaultColumns,
+    aspect_ratio: f32,
+  ) -> Option<String> {
+    match parsed.layout_for(aspect_ratio)? {
+      WorkspaceLayout::Columns(columns) => Some(columns.spec),
+      _ => None,
+    }
   }
 }

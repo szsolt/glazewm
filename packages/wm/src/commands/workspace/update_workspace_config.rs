@@ -39,6 +39,7 @@ pub fn update_workspace_config(
       .or(current_config.bind_to_monitor),
     keep_alive: new_config.keep_alive.unwrap_or(current_config.keep_alive),
     columns: current_config.columns.clone(),
+    layout: current_config.layout,
   };
 
   workspace.set_config(updated_config);

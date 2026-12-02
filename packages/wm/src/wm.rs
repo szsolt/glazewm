@@ -17,8 +17,8 @@ use wm_platform::{
 use crate::{
   commands::{
     container::{
-      focus_container_by_id, focus_in_direction, set_tiling_direction,
-      toggle_tiling_direction,
+      focus_container_by_id, focus_in_direction, set_stack_style,
+      set_tiling_direction, toggle_tiling_direction, StackStyleChange,
     },
     general::{
       cycle_focus, disable_binding_mode, enable_binding_mode,
@@ -32,15 +32,16 @@ use crate::{
     },
     workspace::{
       apply_center, apply_layout, apply_rotate, assign_columns,
-      effective_columns, focus_workspace, move_window_in_columns,
-      move_workspace_in_direction, next_columns_layout,
-      reapply_assigned_columns, unassign_columns, update_workspace_config,
-      workspace_center_window_id,
+      assign_dwindle, effective_columns, focus_workspace, is_dwindle,
+      move_window_in_columns, move_workspace_in_direction,
+      next_columns_layout, reapply_assigned_columns, unassign_columns,
+      update_workspace_config, CenterChoice,
     },
   },
   events::{
     handle_display_settings_changed, handle_mouse_move,
-    handle_window_destroyed, handle_window_focused, handle_window_hidden,
+    handle_stack_bar_clicked, handle_window_destroyed,
+    handle_window_flashed, handle_window_focused, handle_window_hidden,
     handle_window_minimize_ended, handle_window_minimized,
     handle_window_moved_or_resized, handle_window_shown,
     handle_window_title_changed,
@@ -109,6 +110,9 @@ impl WindowManager {
       PlatformEvent::Mouse(event) => {
         handle_mouse_move(&event, state, config)
       }
+      PlatformEvent::StackBarClicked(click) => {
+        handle_stack_bar_clicked(&click, state)
+      }
       PlatformEvent::Window(window_event) => match window_event {
         WindowEvent::Focused { window, .. } => {
           handle_window_focused(&window, state, config)
@@ -139,6 +143,10 @@ impl WindowManager {
         }
         WindowEvent::TitleChanged { window, .. } => {
           handle_window_title_changed(&window, state, config)
+        }
+        WindowEvent::Flashed { window, .. } => {
+          handle_window_flashed(&window, state);
+          Ok(())
         }
         WindowEvent::Destroyed { window_id, .. } => {
           handle_window_destroyed(window_id, state, config)
@@ -347,13 +355,21 @@ impl WindowManager {
         // (its own assignment, or a monitor-shape-derived
         // `general.default_columns` rule) rather than clobbering them with
         // the command defaults, keeping the current center in place. Any
-        // explicit argument applies a one-shot layout instead.
-        if args.is_unset()
+        // explicit argument applies a one-shot layout instead. A bare
+        // `columns` leaves a dwindle workspace alone.
+        if args.is_unset() && is_dwindle(&workspace, config)? {
+          tracing::debug!("Skipping `columns` on a dwindle workspace.");
+          Ok(())
+        } else if args.is_unset()
           && effective_columns(&workspace, config)?.is_some()
         {
-          let center = workspace_center_window_id(&workspace);
-          reapply_assigned_columns(&workspace, center, state, config)
-            .map(|_| ())
+          reapply_assigned_columns(
+            &workspace,
+            CenterChoice::Keep,
+            state,
+            config,
+          )
+          .map(|_| ())
         } else {
           let layout = next_columns_layout(
             &workspace,
@@ -361,7 +377,13 @@ impl WindowManager {
             args.centers_or_default(),
             &args.bias_or_default(),
           )?;
-          apply_layout(&workspace, &layout, None, state, config)
+          apply_layout(
+            &workspace,
+            &layout,
+            CenterChoice::Focused,
+            state,
+            config,
+          )
         }
       }
       InvokeCommand::AssignColumns(args) => {
@@ -390,9 +412,32 @@ impl WindowManager {
         unassign_columns(&workspace);
         Ok(())
       }
+      InvokeCommand::AssignDwindle => {
+        let workspace =
+          subject_container.workspace().context("No workspace.")?;
+
+        assign_dwindle(&workspace);
+        Ok(())
+      }
+      InvokeCommand::StackStyle { style, cycle } => {
+        match subject_container.as_tiling_window() {
+          Some(window) => set_stack_style(
+            window,
+            StackStyleChange::from_args(*style, *cycle),
+            state,
+            config,
+          ),
+          None => Ok(()),
+        }
+      }
       InvokeCommand::Rotate(args) => {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
+
+        if is_dwindle(&workspace, config)? {
+          tracing::debug!("Skipping `rotate` on a dwindle workspace.");
+          return Ok(());
+        }
 
         apply_rotate(&workspace, args.ccw, state, config)
       }
@@ -400,17 +445,20 @@ impl WindowManager {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
 
+        if is_dwindle(&workspace, config)? {
+          tracing::debug!("Skipping `center` on a dwindle workspace.");
+          return Ok(());
+        }
+
         apply_center(&workspace, state, config)
       }
       InvokeCommand::Move(args) => {
         match subject_container.as_window_container() {
           Ok(window) => {
             if let Some(direction) = &args.direction {
-              // Within a workspace's columns, move relocates the window
-              // inside the declarative grid; at the grid's edge (or with
-              // no columns) it falls back to the default
-              // mover, which carries the window to the
-              // neighbouring workspace/monitor.
+              // On a columns workspace, move stays inside the grid and
+              // hands off to the next monitor at the edge. Without
+              // columns it falls back to the default mover.
               if !move_window_in_columns(
                 &window, direction, state, config,
               )? {

@@ -30,6 +30,9 @@ pub struct PendingSync {
   /// Whether to jump the cursor to the focused container (if enabled in
   /// user config).
   needs_cursor_jump: bool,
+
+  /// Whether the stacks' title strips should be redrawn.
+  needs_stack_bars_update: bool,
 }
 
 impl PendingSync {
@@ -40,6 +43,7 @@ impl PendingSync {
       || self.needs_focused_effect_update
       || self.needs_all_effects_update
       || self.needs_cursor_jump
+      || self.needs_stack_bars_update
   }
 
   pub fn clear(&mut self) -> &mut Self {
@@ -49,6 +53,7 @@ impl PendingSync {
     self.needs_focused_effect_update = false;
     self.needs_all_effects_update = false;
     self.needs_cursor_jump = false;
+    self.needs_stack_bars_update = false;
     self
   }
 
@@ -114,6 +119,25 @@ impl PendingSync {
   pub fn queue_cursor_jump(&mut self) -> &mut Self {
     self.needs_cursor_jump = true;
     self
+  }
+
+  /// Queues a redraw of the stacks' title strips, e.g. after a title
+  /// change.
+  pub fn queue_stack_bars_update(&mut self) -> &mut Self {
+    self.needs_stack_bars_update = true;
+    self
+  }
+
+  /// Whether the stacks' title strips may be out of date: a title
+  /// changed, or something that moves, restyles or refocuses a stack is
+  /// queued.
+  pub fn needs_stack_bars_update(&self) -> bool {
+    self.needs_stack_bars_update
+      || self.needs_focus_update
+      || self.needs_focused_effect_update
+      || self.needs_all_effects_update
+      || !self.containers_to_redraw.is_empty()
+      || !self.workspaces_to_reorder.is_empty()
   }
 
   pub fn needs_focus_update(&self) -> bool {

@@ -26,7 +26,7 @@ use wm_platform::DispatcherExtMacOs;
 use wm_platform::{
   Dispatcher, DisplayListener, EventLoop, KeybindingListener,
   MouseEventKind, MouseListener, PlatformEvent, SingleInstance,
-  WindowListener,
+  StackBarListener, WindowListener,
 };
 
 use crate::{
@@ -153,6 +153,7 @@ async fn start_wm(
   // Start listening for platform events after populating initial state.
   let mut window_listener = WindowListener::new(dispatcher)?;
   let mut display_listener = DisplayListener::new(dispatcher)?;
+  let mut stack_bar_listener = StackBarListener::new(dispatcher)?;
   let mut mouse_listener = MouseListener::new(
     if config.value.general.focus_follows_cursor {
       &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
@@ -205,6 +206,10 @@ async fn start_wm(
       Some(event) = window_listener.next_event() => {
         tracing::debug!("Received window event: {:?}", event);
         wm.process_event(PlatformEvent::Window(event), &mut config)
+      },
+      Some(click) = stack_bar_listener.next_event() => {
+        tracing::debug!("Received stack bar click: {:?}", click);
+        wm.process_event(PlatformEvent::StackBarClicked(click), &mut config)
       },
       Some(()) = display_listener.next_event() => {
         tracing::debug!("Received display settings changed event.");
