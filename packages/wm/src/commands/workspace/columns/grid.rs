@@ -157,7 +157,8 @@ impl ColumnGrid {
 
   /// Rebuilds `workspace` into these columns (left-to-right), sized to
   /// their widths and stacked in their styles. Empty columns are dropped
-  /// and widths renormalised.
+  /// and widths renormalised. A column keeps its row heights when its row
+  /// count is unchanged, else its rows are split evenly.
   /// Records the center column's top window on the workspace.
   ///
   /// Uses only the existing tree primitives — `move_container_within_tree`
@@ -173,14 +174,37 @@ impl ColumnGrid {
   ) -> anyhow::Result<()> {
     workspace.set_center_window_id(self.center_window_id());
 
-    // Drop empty columns, pairing each surviving column with its width.
+    // Row heights of the columns now on screen, so a column that keeps
+    // its row count keeps its heights slot by slot, as columns keep their
+    // widths.
+    let mut old_heights = workspace
+      .tiling_children()
+      .map(|child| match child {
+        TilingContainer::Split(split) => split
+          .tiling_children()
+          .map(|row| row.tiling_size())
+          .collect(),
+        TilingContainer::TilingWindow(_) => vec![1.0],
+      })
+      .collect::<Vec<Vec<f32>>>()
+      .into_iter();
+
+    // Drop empty columns, pairing each surviving column with its width
+    // and row heights.
     let mut cols: Vec<Vec<TilingWindow>> = Vec::new();
     let mut fracs: Vec<f32> = Vec::new();
     let mut styles: Vec<Option<StackStyle>> = Vec::new();
+    let mut heights: Vec<Vec<f32>> = Vec::new();
     for ((column, width), style) in
       self.columns.into_iter().zip(self.widths).zip(self.styles)
     {
+      let old = old_heights.next().unwrap_or_default();
       if !column.is_empty() {
+        heights.push(if old.len() == column.len() {
+          old
+        } else {
+          vec![1.0 / column.len() as f32; column.len()]
+        });
         cols.push(column);
         fracs.push(width);
         styles.push(style);
@@ -201,6 +225,13 @@ impl ColumnGrid {
     workspace.set_tiling_direction(TilingDirection::Horizontal);
     let workspace_container: Container = workspace.clone().into();
 
+    // The rebuild below reorders focus by tree position, so note the
+    // current order to restore once the columns are rebuilt.
+    let focus_order = workspace
+      .descendant_focus_order()
+      .map(|container| container.id())
+      .collect::<Vec<_>>();
+
     // Phase 1: pull every window up to the workspace in the final flat
     // order (columns left-to-right, windows top-to-bottom). Moving windows
     // out of their old split containers flattens those splits away.
@@ -218,7 +249,9 @@ impl ColumnGrid {
     // Phase 2: wrap every column into a vertical split, except a single
     // unstacked window, which already sits directly under the workspace.
     let mut column_entities: Vec<Container> = Vec::new();
-    for (column, style) in cols.iter().zip(&styles) {
+    for ((column, style), heights) in
+      cols.iter().zip(&styles).zip(&heights)
+    {
       if column.len() == 1 && style.is_none() {
         column_entities.push(column[0].clone().into());
         continue;
@@ -237,10 +270,8 @@ impl ColumnGrid {
       wrap_in_split_container(&split, &workspace_container, &children)?;
       split.set_stack_style(*style);
 
-      // Even split between the column's rows.
-      let row_size = 1.0 / column.len() as f32;
-      for window in column {
-        window.set_tiling_size(row_size);
+      for (window, height) in column.iter().zip(heights) {
+        window.set_tiling_size(*height);
       }
 
       column_entities.push(split.into());
@@ -253,6 +284,14 @@ impl ColumnGrid {
       }
     }
 
+    // Restore the focus order, so each stack keeps its shown tab and
+    // focusing into a column lands on its last focused window.
+    for entity in
+      std::iter::once(&workspace_container).chain(&column_entities)
+    {
+      restore_focus_order(entity, &focus_order);
+    }
+
     // One atomic redraw of the whole workspace.
     state
       .pending_sync
@@ -260,6 +299,35 @@ impl ColumnGrid {
 
     Ok(())
   }
+}
+
+/// Sorts the container's child focus order by `focus_order`, ranking each
+/// child by its most recently focused descendant (or itself). Children
+/// missing from `focus_order` keep their relative order at the end.
+fn restore_focus_order(container: &Container, focus_order: &[Uuid]) {
+  let rank = |child: &Container| {
+    child
+      .self_and_descendants()
+      .filter_map(|descendant| {
+        focus_order.iter().position(|&id| id == descendant.id())
+      })
+      .min()
+      .unwrap_or(usize::MAX)
+  };
+
+  let mut ids = container
+    .borrow_child_focus_order()
+    .iter()
+    .copied()
+    .collect::<Vec<_>>();
+
+  ids.sort_by_cached_key(|id| {
+    container
+      .child_by_id(id)
+      .map_or(usize::MAX, |child| rank(&child))
+  });
+
+  *container.borrow_child_focus_order_mut() = ids.into();
 }
 
 /// Index of the single strictly-widest column, if any. Equal-width columns

@@ -227,6 +227,47 @@ pub(super) fn with_token_style(
     .join(",")
 }
 
+/// `spec` with the window counts and stack styles of tokens `a` and `b`
+/// swapped. Each token keeps its width, so widths stay with their slots.
+pub(super) fn with_swapped_tokens(
+  spec: &str,
+  a: usize,
+  b: usize,
+) -> String {
+  // A token's parts: its count, its `:<width>` and its `/<style>`.
+  let parts = |token: &str| {
+    let (body, style) = token
+      .find('/')
+      .map_or((token, ""), |index| token.split_at(index));
+    let (count, width) = body
+      .find(':')
+      .map_or((body, ""), |index| body.split_at(index));
+    (count.to_string(), width.to_string(), style.to_string())
+  };
+
+  let tokens = spec_tokens(spec).map(parts).collect::<Vec<_>>();
+
+  tokens
+    .iter()
+    .enumerate()
+    .map(|(index, (count, width, style))| {
+      let other = match index {
+        _ if index == a => tokens.get(b),
+        _ if index == b => tokens.get(a),
+        _ => None,
+      };
+
+      match other {
+        Some((other_count, _, other_style)) => {
+          format!("{other_count}{width}{other_style}")
+        }
+        None => format!("{count}{width}{style}"),
+      }
+    })
+    .collect::<Vec<_>>()
+    .join(",")
+}
+
 /// Parses a column width: a bare number is a weight, a `%` suffix is a
 /// percentage of the workspace (at most 100%) and a `px` suffix is
 /// pixels. The number must be finite and above zero.
@@ -578,7 +619,8 @@ mod tests {
   use super::{
     center_fraction, column_widths, distribute_columns, laid_out_shape,
     next_layout_index, parse_columns_spec, split_spec_list,
-    with_token_style, ColumnKind, ColumnShape, ColumnWidth, WidthBasis,
+    with_swapped_tokens, with_token_style, ColumnKind, ColumnShape,
+    ColumnWidth, WidthBasis,
   };
 
   /// A 1000 px wide workspace at 100% scale.
@@ -1080,5 +1122,12 @@ mod tests {
   #[test]
   fn widths_split_remainder_evenly() {
     assert_widths(&widths("*,C,*", 0.6, BASIS), &[0.2, 0.6, 0.2]);
+  }
+
+  #[test]
+  fn swapped_tokens_keep_their_widths() {
+    assert_eq!(with_swapped_tokens("2:30%/t,C,*", 0, 2), "*:30%,C,2/t");
+    assert_eq!(with_swapped_tokens("*/s, 1:3 ,C", 1, 0), "1,*:3/s,C");
+    assert_eq!(with_swapped_tokens("1,C,*", 0, 0), "1,C,*");
   }
 }

@@ -213,6 +213,17 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn dpi(&self) -> crate::Result<Option<u32>>;
 
+  /// Starts moving the window with the mouse, as if its title bar was
+  /// dragged, for as long as the left button stays held.
+  ///
+  /// Does nothing once the button is released. The window should be in
+  /// the foreground.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn begin_drag_move(&self) -> crate::Result<()>;
+
   /// Thin wrapper around [`SetWindowPos`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos).
   ///
   /// # Platform-specific
@@ -375,6 +386,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn dpi(&self) -> crate::Result<Option<u32>> {
     self.inner.dpi()
+  }
+
+  fn begin_drag_move(&self) -> crate::Result<()> {
+    self.inner.begin_drag_move()
   }
 
   fn set_window_pos(

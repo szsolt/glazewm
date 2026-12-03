@@ -3,7 +3,7 @@ use wm_common::TilingDirection;
 use wm_platform::Direction;
 
 use super::CommonGetters;
-use crate::models::{TilingContainer, TilingWindow};
+use crate::models::{SplitContainer, TilingContainer, TilingWindow};
 
 #[delegatable_trait]
 pub trait TilingDirectionGetters: CommonGetters {
@@ -36,9 +36,16 @@ pub trait TilingDirectionGetters: CommonGetters {
     direction: &Direction,
   ) -> Option<TilingContainer> {
     // When the tiling direction is the inverse of the direction, return
-    // the last focused tiling child.
-    if self.tiling_direction()
-      != TilingDirection::from_direction(direction)
+    // the last focused tiling child. A stack shows only that child, so it
+    // is entered there from any side.
+    let is_stack = self
+      .as_container()
+      .as_split()
+      .is_some_and(SplitContainer::is_stack);
+
+    if is_stack
+      || self.tiling_direction()
+        != TilingDirection::from_direction(direction)
     {
       return self
         .child_focus_order()

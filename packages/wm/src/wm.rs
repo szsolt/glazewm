@@ -26,28 +26,29 @@ use crate::{
     },
     monitor::focus_monitor,
     window::{
-      ignore_window, move_window_in_direction, move_window_to_workspace,
-      resize_window, set_window_position, set_window_size,
-      update_window_state, WindowPositionTarget,
+      ignore_window, move_stack_in_direction, move_window_in_direction,
+      move_window_to_workspace, resize_window, set_window_position,
+      set_window_size, update_window_state, WindowPositionTarget,
     },
     workspace::{
       apply_center, apply_layout, apply_rotate, assign_columns,
       assign_dwindle, effective_columns, focus_workspace, is_dwindle,
-      move_window_in_columns, move_workspace_in_direction,
-      next_columns_layout, reapply_assigned_columns, unassign_columns,
-      update_workspace_config, CenterChoice,
+      move_stacked_column, move_window_in_columns,
+      move_workspace_in_direction, next_columns_layout,
+      reapply_assigned_columns, unassign_columns, update_workspace_config,
+      CenterChoice,
     },
   },
   events::{
     handle_display_settings_changed, handle_mouse_move,
-    handle_stack_bar_clicked, handle_window_destroyed,
+    handle_stack_bar_event, handle_window_destroyed,
     handle_window_flashed, handle_window_focused, handle_window_hidden,
     handle_window_minimize_ended, handle_window_minimized,
     handle_window_moved_or_resized, handle_window_shown,
     handle_window_title_changed,
   },
   ipc_server::IpcServer,
-  models::{Container, WorkspaceTarget},
+  models::{Container, WindowContainer, WorkspaceTarget},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -110,8 +111,8 @@ impl WindowManager {
       PlatformEvent::Mouse(event) => {
         handle_mouse_move(&event, state, config)
       }
-      PlatformEvent::StackBarClicked(click) => {
-        handle_stack_bar_clicked(&click, state)
+      PlatformEvent::StackBar(event) => {
+        handle_stack_bar_event(&event, state, config)
       }
       PlatformEvent::Window(window_event) => match window_event {
         WindowEvent::Focused { window, .. } => {
@@ -456,12 +457,28 @@ impl WindowManager {
         match subject_container.as_window_container() {
           Ok(window) => {
             if let Some(direction) = &args.direction {
+              // With `--stack`, the window's stack moves as one unit: a
+              // stacked column swaps with its neighbour, and a stack
+              // elsewhere moves like a window. Outside a stack, the
+              // window moves as usual.
+              let moved_stack = match &window {
+                WindowContainer::TilingWindow(tiling) if args.stack => {
+                  move_stacked_column(tiling, direction, state, config)?
+                    || move_stack_in_direction(
+                      tiling, direction, state, config,
+                    )?
+                }
+                _ => false,
+              };
+
               // On a columns workspace, move stays inside the grid and
               // hands off to the next monitor at the edge. Without
               // columns it falls back to the default mover.
-              if !move_window_in_columns(
-                &window, direction, state, config,
-              )? {
+              if !moved_stack
+                && !move_window_in_columns(
+                  &window, direction, state, config,
+                )?
+              {
                 move_window_in_direction(
                   window.clone(),
                   direction,

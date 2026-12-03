@@ -5,7 +5,9 @@ use anyhow::Context;
 use wm_common::{GapsConfig, TilingDirection};
 
 use super::{CommonGetters, TilingDirectionGetters};
-use crate::models::{Container, DirectionContainer, TilingContainer};
+use crate::models::{
+  Container, DirectionContainer, SplitContainer, TilingContainer,
+};
 
 pub const MIN_TILING_SIZE: f32 = 0.01;
 
@@ -42,11 +44,17 @@ pub trait TilingSizeGetters: CommonGetters {
   }
 
   /// Gets the container to resize when resizing a tiling window.
+  ///
+  /// Everything in a stack shares the stack's rect, so when the container
+  /// to resize sits in a stack, the stack is resized in its place.
   fn container_to_resize(
     &self,
     is_width_resize: bool,
   ) -> anyhow::Result<Option<TilingContainer>> {
-    let parent = self.direction_container().context("No parent.")?;
+    let parent = self
+      .parent()
+      .and_then(|parent| parent.direction_container())
+      .context("No parent.")?;
 
     let tiling_direction = parent.tiling_direction();
 
@@ -62,23 +70,28 @@ pub trait TilingSizeGetters: CommonGetters {
         DirectionContainer::Split(parent) => Some(parent.into()),
         DirectionContainer::Workspace(_) => None,
       }
+    } else if self.tiling_siblings().count() > 0 {
+      // Window can only be resized if it has siblings.
+      Some(self.as_tiling_container()?)
     } else {
-      let grandparent = parent.parent().context("No grandparent.")?;
-
-      if self.tiling_siblings().count() > 0 {
-        // Window can only be resized if it has siblings.
-        Some(self.as_tiling_container()?)
-      } else {
-        // Resize grandparent in layouts like H[1 V[2 H[3]]], where
-        // container 3 is resized horizontally.
-        match grandparent {
-          Container::Split(grandparent) => Some(grandparent.into()),
-          _ => None,
-        }
+      // Resize grandparent in layouts like H[1 V[2 H[3]]], where
+      // container 3 is resized horizontally.
+      match parent.parent().context("No grandparent.")? {
+        Container::Split(grandparent) => Some(grandparent.into()),
+        _ => None,
       }
     };
 
-    Ok(container_to_resize)
+    let stack = container_to_resize
+      .as_ref()
+      .and_then(CommonGetters::parent)
+      .and_then(|parent| parent.as_split().cloned())
+      .filter(SplitContainer::is_stack);
+
+    match stack {
+      Some(stack) => stack.container_to_resize(is_width_resize),
+      None => Ok(container_to_resize),
+    }
   }
 }
 
@@ -107,4 +120,57 @@ macro_rules! impl_tiling_size_getters {
       }
     }
   };
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::StackStyle;
+
+  use super::*;
+  use crate::models::{SplitContainer, TilingWindow, Workspace};
+
+  #[test]
+  fn windows_in_a_stack_resize_the_whole_stack() {
+    for style in
+      [StackStyle::Tabbed, StackStyle::Stacked, StackStyle::Hidden]
+    {
+      let outside = TilingWindow::mock().call();
+      let a = TilingWindow::mock().call();
+      let b = TilingWindow::mock().call();
+      let split = SplitContainer::mock()
+        .tiling_containers(vec![a.clone().into(), b.into()])
+        .call();
+      let _workspace = Workspace::mock()
+        .tiling_containers(vec![outside.into(), split.clone().into()])
+        .call();
+      split.set_stack_style(Some(style));
+
+      let resized = a.container_to_resize(true).unwrap();
+      assert_eq!(resized, Some(split.into()));
+    }
+  }
+
+  #[test]
+  fn windows_in_a_sub_split_tab_resize_the_whole_stack() {
+    let outside = TilingWindow::mock().call();
+    let a = TilingWindow::mock().call();
+    let b = TilingWindow::mock().call();
+    let c = TilingWindow::mock().call();
+    let tab = SplitContainer::mock()
+      .tiling_containers(vec![a.clone().into(), b.into()])
+      .call();
+    tab.set_tiling_direction(TilingDirection::Vertical);
+    let stack = SplitContainer::mock()
+      .tiling_containers(vec![tab.into(), c.into()])
+      .call();
+    let _workspace = Workspace::mock()
+      .tiling_containers(vec![outside.into(), stack.clone().into()])
+      .call();
+    stack.set_stack_style(Some(StackStyle::Tabbed));
+
+    // Width resizes the tab, which is the stack's job; height resizes
+    // the window against its neighbour in the tab.
+    assert_eq!(a.container_to_resize(true).unwrap(), Some(stack.into()));
+    assert_eq!(a.container_to_resize(false).unwrap(), Some(a.into()));
+  }
 }
