@@ -36,6 +36,11 @@ use crate::{Color, CornerStyle, Delta, OpacityValue, RectDelta};
   serde::Serialize,
   serde::Deserialize,
 )]
+#[allow(
+  clippy::unsafe_derive_deserialize,
+  reason = "The `unsafe` in `from_window_element` only reads the id from \
+            the OS; any deserialized id is a valid `WindowId`."
+)]
 pub struct WindowId(
   #[cfg(target_os = "windows")] pub isize,
   #[cfg(target_os = "macos")] pub u32,
