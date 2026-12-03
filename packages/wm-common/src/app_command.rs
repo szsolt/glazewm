@@ -163,6 +163,18 @@ pub enum InvokeCommand {
   AssignColumns(InvokeColumnsCommand),
   UnassignColumns,
   AssignDwindle,
+  /// Moves the focused workspace to the next layout in a list and
+  /// re-tiles its windows into it.
+  CycleLayout {
+    /// `;`-separated layouts, e.g. `*,C:70%,*;default;dwindle`. Each is
+    /// a column spec (see `assign-columns`), `dwindle`, `plain`, or
+    /// `default` (or `none`), which clears the picked layout so the
+    /// workspace falls back to its config. Must be space-free.
+    ///
+    /// Omitted, it cycles `default`, `dwindle` and `plain`, leaving out
+    /// whichever of the last two is already the workspace's default.
+    layouts: Option<String>,
+  },
   /// Sets the stack style of the focused window's slot. `split` turns
   /// stacking off.
   StackStyle {

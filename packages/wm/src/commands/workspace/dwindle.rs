@@ -4,7 +4,7 @@
 use anyhow::Context;
 use wm_common::TilingDirection;
 
-use super::is_dwindle;
+use super::{is_dwindle, retile_in_row, tiling_windows_on_screen};
 use crate::{
   commands::container::{
     flatten_child_split_containers, flatten_split_container,
@@ -18,6 +18,7 @@ use crate::{
     TilingSizeGetters,
   },
   user_config::UserConfig,
+  wm_state::WmState,
 };
 
 /// Where a tiling window goes on a dwindle workspace: right after the
@@ -165,6 +166,90 @@ fn sizes_of(parent: &Container) -> Vec<(TilingContainer, f32)> {
       (child, size)
     })
     .collect()
+}
+
+/// Rebuilds the workspace's tiling windows into a dwindle spiral, as if
+/// they had been opened one by one on a dwindle workspace: the focused
+/// window takes the first half along the workspace's longer side, the
+/// next window in on-screen order half of what is left, and so on. Every
+/// existing split and stack is removed.
+pub fn retile_dwindle(
+  workspace: &Workspace,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let mut windows = tiling_windows_on_screen(workspace);
+  let focused = workspace
+    .descendant_focus_order()
+    .find_map(|container| container.as_tiling_window().cloned());
+
+  if let Some(index) = focused.and_then(|focused| {
+    windows
+      .iter()
+      .position(|window| window.id() == focused.id())
+  }) {
+    let focused = windows.remove(index);
+    windows.insert(0, focused);
+  }
+
+  // Start from one flat row, then nest the spiral into it.
+  retile_in_row(workspace, windows.clone(), state, config)?;
+
+  let Some((last, placed)) = windows.split_last() else {
+    return Ok(());
+  };
+
+  let rect = workspace.to_rect()?;
+  let (mut width, mut height) = (rect.width(), rect.height());
+  let longer_side = |width: i32, height: i32| {
+    if width >= height {
+      TilingDirection::Horizontal
+    } else {
+      TilingDirection::Vertical
+    }
+  };
+
+  let mut direction = longer_side(width, height);
+  workspace.set_tiling_direction(direction.clone());
+  let mut parent: Container = workspace.clone().into();
+  // Share of `parent` still held by the windows not yet placed.
+  let mut remaining = 1.0;
+
+  for (index, window) in placed.iter().enumerate() {
+    window.set_tiling_size(remaining / 2.0);
+    remaining /= 2.0;
+
+    match direction {
+      TilingDirection::Horizontal => width /= 2,
+      TilingDirection::Vertical => height /= 2,
+    }
+
+    // The rest splits along its own longer side. Running the same way
+    // as `parent`, it just keeps going there; otherwise it needs its own
+    // split, unless only one window is left.
+    let next_direction = longer_side(width, height);
+    if next_direction != direction && index + 2 < windows.len() {
+      let split = SplitContainer::new(
+        next_direction.clone(),
+        config.value.gaps.clone(),
+      );
+      let unplaced = windows[index + 1..]
+        .iter()
+        .map(|window| window.clone().into())
+        .collect::<Vec<TilingContainer>>();
+
+      wrap_in_split_container(&split, &parent, &unplaced)?;
+      split.set_tiling_size(remaining);
+
+      parent = split.into();
+      remaining = 1.0;
+      direction = next_direction;
+    }
+  }
+
+  last.set_tiling_size(remaining);
+
+  Ok(())
 }
 
 /// Flattens every split on a dwindle workspace that is left holding a

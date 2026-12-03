@@ -582,7 +582,7 @@ pub enum NamedLayout {
 }
 
 /// The layout a workspace resolves to.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkspaceLayout {
   /// A column layout.

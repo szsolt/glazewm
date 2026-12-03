@@ -304,7 +304,10 @@ impl ColumnGrid {
 /// Sorts the container's child focus order by `focus_order`, ranking each
 /// child by its most recently focused descendant (or itself). Children
 /// missing from `focus_order` keep their relative order at the end.
-fn restore_focus_order(container: &Container, focus_order: &[Uuid]) {
+pub(crate) fn restore_focus_order(
+  container: &Container,
+  focus_order: &[Uuid],
+) {
   let rank = |child: &Container| {
     child
       .self_and_descendants()

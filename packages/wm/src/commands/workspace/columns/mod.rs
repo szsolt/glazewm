@@ -13,18 +13,20 @@ mod spec;
 use anyhow::Context;
 use uuid::Uuid;
 use wm_common::{
-  ColumnBias, ColumnLayout, DefaultLayout, FocusAfterClose, NamedLayout,
-  StackStyle, VecDequeExt, WorkspaceLayout,
+  ColumnBias, ColumnLayout, DefaultLayout, FocusAfterClose,
+  InvokeColumnsCommand, NamedLayout, StackStyle, VecDequeExt,
+  WorkspaceLayout,
 };
 use wm_platform::{Direction, Point, Rect};
 
+pub(crate) use self::grid::restore_focus_order;
 use self::{
   grid::ColumnGrid,
   spec::{
     center_fraction, clamp_center, column_widths, distribute_columns,
     laid_out_shape, next_layout_index, parse_columns_spec,
     split_spec_list, token_window_counts, with_swapped_tokens,
-    with_token_style, ColumnKind, WidthBasis,
+    with_token_style, ColumnKind, ColumnShape, WidthBasis,
   },
 };
 use crate::{
@@ -87,21 +89,30 @@ pub fn apply_layout(
   let kinds = parse_columns_spec(&layout.spec)?;
   let bias = &layout.bias;
 
-  let mut windows = workspace
-    .descendants()
-    .filter_map(|container| match container {
-      Container::TilingWindow(window) => Some(window),
-      _ => None,
-    })
-    .collect::<Vec<_>>();
+  let windows = tiling_windows_on_screen(workspace);
+
+  // A lone window isn't laid out, but it must not stay in the split or
+  // stack its column used to be, e.g. after the other windows close.
+  if let [window] = windows.as_slice() {
+    if window.parent() != Some(workspace.clone().into()) {
+      ColumnGrid {
+        columns: vec![vec![window.clone()]],
+        widths: vec![1.0],
+        center: kinds
+          .iter()
+          .any(|k| matches!(k, ColumnKind::Center { .. }))
+          .then_some(0),
+        styles: vec![None],
+      }
+      .render(workspace, state, config)?;
+    }
+
+    return Ok(());
+  }
 
   if windows.len() < 2 {
     return Ok(());
   }
-
-  windows.sort_by_key(|window| {
-    window.to_rect().map_or((0, 0), |rect| (rect.x(), rect.y()))
-  });
 
   let columns =
     if kinds.iter().any(|k| matches!(k, ColumnKind::Center { .. })) {
@@ -265,7 +276,8 @@ pub fn unassign_columns(workspace: &Workspace) {
 /// Resolves the layout a workspace should currently use. The first of
 /// these that applies wins:
 ///
-/// 1. The layout picked at runtime (`assign-columns`, `assign-dwindle`).
+/// 1. The layout picked at runtime (`assign-columns`, `assign-dwindle`,
+///    `cycle-layout`).
 /// 2. The workspace's own `columns` or `layout` config.
 /// 3. The first `general.default_columns` rule whose aspect-ratio band
 ///    contains the current monitor's `width / height`.
@@ -277,10 +289,18 @@ pub fn effective_layout(
   workspace: &Workspace,
   config: &UserConfig,
 ) -> anyhow::Result<WorkspaceLayout> {
-  if let Some(layout) = workspace.assigned_layout() {
-    return Ok(layout);
+  match workspace.assigned_layout() {
+    Some(layout) => Ok(layout),
+    None => configured_layout(workspace, config),
   }
+}
 
+/// The layout the workspace falls back to when none is picked at runtime:
+/// steps 2 to 4 of [`effective_layout`].
+pub fn configured_layout(
+  workspace: &Workspace,
+  config: &UserConfig,
+) -> anyhow::Result<WorkspaceLayout> {
   let workspace_config = workspace.config();
   if let Some(columns) = workspace_config.columns {
     return Ok(WorkspaceLayout::Columns(columns));
@@ -514,8 +534,63 @@ pub fn next_columns_layout(
     .collect::<Vec<_>>();
 
   let grid = ColumnGrid::read(workspace);
+  let shapes = candidate_shapes(workspace, &grid, &candidates)?;
+  let index = next_layout_index(&shapes, grid.shape().as_ref());
+
+  candidates
+    .into_iter()
+    .nth(index)
+    .context("No column layout candidates.")
+}
+
+/// Index of the first of `specs` whose layout matches the workspace's
+/// current columns, comparing shapes the way [`next_columns_layout`]
+/// does. Each spec uses the default center width and bias.
+///
+/// Returns `None` when none matches, or with fewer than two tiling
+/// windows.
+pub fn matching_columns_spec(
+  workspace: &Workspace,
+  specs: &[&str],
+) -> anyhow::Result<Option<usize>> {
+  let candidates = specs
+    .iter()
+    .map(|spec| ColumnLayout {
+      spec: (*spec).to_string(),
+      center: InvokeColumnsCommand::DEFAULT_CENTER,
+      bias: ColumnBias::default(),
+      resized_center: None,
+    })
+    .collect::<Vec<_>>();
+
+  let grid = ColumnGrid::read(workspace);
+  let Some(current) = grid.shape() else {
+    return Ok(None);
+  };
+
+  Ok(
+    candidate_shapes(workspace, &grid, &candidates)?
+      .iter()
+      .position(|shape| {
+        shape.as_ref().is_some_and(|shape| shape.matches(&current))
+      }),
+  )
+}
+
+/// Checks that `spec` is a single valid column spec.
+pub fn check_columns_spec(spec: &str) -> anyhow::Result<()> {
+  parse_columns_spec(spec).map(|_| ())
+}
+
+/// What each candidate layout would lay the grid's windows out to.
+fn candidate_shapes(
+  workspace: &Workspace,
+  grid: &ColumnGrid,
+  candidates: &[ColumnLayout],
+) -> anyhow::Result<Vec<Option<ColumnShape>>> {
   let basis = width_basis(workspace)?;
-  let shapes = candidates
+
+  candidates
     .iter()
     .map(|layout| {
       let kinds = parse_columns_spec(&layout.spec)?;
@@ -524,18 +599,52 @@ pub fn next_columns_layout(
         &kinds,
         grid.window_count(),
         center,
-        bias,
+        &layout.bias,
         basis,
       ))
     })
-    .collect::<anyhow::Result<Vec<_>>>()?;
+    .collect()
+}
 
-  let index = next_layout_index(&shapes, grid.shape().as_ref());
+/// Lays the workspace's tiling windows side by side in `windows` order,
+/// one equal-width window per column, with every split and stack
+/// removed. `windows` must hold every tiling window of the workspace.
+pub fn retile_in_row(
+  workspace: &Workspace,
+  windows: Vec<TilingWindow>,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  #[allow(clippy::cast_precision_loss)]
+  let width = 1.0 / windows.len().max(1) as f32;
 
-  candidates
-    .into_iter()
-    .nth(index)
-    .context("No column layout candidates.")
+  ColumnGrid {
+    widths: vec![width; windows.len()],
+    styles: vec![None; windows.len()],
+    columns: windows.into_iter().map(|window| vec![window]).collect(),
+    center: None,
+  }
+  .render(workspace, state, config)
+}
+
+/// The workspace's tiling windows in on-screen order: left to right, then
+/// top to bottom.
+pub fn tiling_windows_on_screen(
+  workspace: &Workspace,
+) -> Vec<TilingWindow> {
+  let mut windows = workspace
+    .descendants()
+    .filter_map(|container| match container {
+      Container::TilingWindow(window) => Some(window),
+      _ => None,
+    })
+    .collect::<Vec<_>>();
+
+  windows.sort_by_key(|window| {
+    window.to_rect().map_or((0, 0), |rect| (rect.x(), rect.y()))
+  });
+
+  windows
 }
 
 /// The workspace width and monitor scale factor that `%` and `px` column
@@ -1190,6 +1299,40 @@ mod tests {
       .iter()
       .map(Vec::len)
       .collect()
+  }
+
+  /// The last window left in a stacked side column comes out of the
+  /// stack instead of keeping a one-tab stack bar.
+  #[test]
+  fn lone_window_leaves_its_stacked_column() {
+    let (mut state, workspace, windows) = setup(2);
+    let config = config_with_default_columns("C,*/s");
+
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Window(windows[0].id()),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    let stack = windows[1].parent().unwrap();
+    assert_eq!(
+      stack.as_split().unwrap().stack_style(),
+      Some(StackStyle::Stacked)
+    );
+
+    unmanage_window(windows[0].clone().into(), &mut state).unwrap();
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Keep,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    assert_eq!(windows[1].parent(), Some(workspace.clone().into()));
+    assert_eq!(workspace.tiling_children().count(), 1);
+    assert!((windows[1].tiling_size() - 1.0).abs() < 1e-4);
   }
 
   /// Each press of a `;` spec list applies the next spec, wrapping

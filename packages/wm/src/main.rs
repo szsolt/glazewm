@@ -30,8 +30,8 @@ use wm_platform::{
 };
 
 use crate::{
-  ipc_server::IpcServer, sys_tray::SystemTray, user_config::UserConfig,
-  wm::WindowManager,
+  ipc_server::IpcServer, session::Session, sys_tray::SystemTray,
+  user_config::UserConfig, wm::WindowManager, wm_state::WmState,
 };
 
 mod commands;
@@ -39,6 +39,7 @@ mod events;
 mod ipc_server;
 mod models;
 mod pending_sync;
+mod session;
 mod sys_tray;
 mod traits;
 mod user_config;
@@ -185,6 +186,9 @@ async fn start_wm(
   cleanup_interval
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+  // Last session written to disk, to skip writes when nothing moved.
+  let mut saved_session = None;
+
   loop {
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
@@ -223,7 +227,9 @@ async fn start_wm(
         if wm.state.is_paused {
           Ok(())
         } else {
-          wm.state.cleanup_invalid_windows()
+          wm.state.cleanup_invalid_windows().and_then(|()| {
+            save_session(&wm.state, &config, &mut saved_session)
+          })
         }
       },
       Some((
@@ -298,7 +304,29 @@ async fn start_wm(
   }
 
   tracing::info!("Window manager shutting down.");
+
+  if let Err(err) = save_session(&wm.state, &config, &mut saved_session) {
+    tracing::warn!("Failed to save session: {:?}", err);
+  }
+
   wm.cleanup(&mut config, &mut ipc_server);
+
+  Ok(())
+}
+
+/// Writes where windows and workspaces are to the session file, unless
+/// nothing changed since the last write.
+fn save_session(
+  state: &WmState,
+  config: &UserConfig,
+  saved_session: &mut Option<Session>,
+) -> anyhow::Result<()> {
+  let session = Session::capture(state);
+
+  if saved_session.as_ref() != Some(&session) {
+    session.save(config)?;
+    *saved_session = Some(session);
+  }
 
   Ok(())
 }
