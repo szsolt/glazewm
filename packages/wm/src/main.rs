@@ -73,7 +73,7 @@ fn main() -> anyhow::Result<()> {
           // If unable to start the WM, the error is fatal and a message
           // dialog is shown.
           tracing::error!("{:?}", err);
-          dispatcher.show_error_dialog("Fatal error", &err.to_string());
+          dispatcher.show_error_dialog("Fatal error", &format!("{err:#}"));
         }
 
         if let Err(err) = dispatcher.stop_event_loop() {
