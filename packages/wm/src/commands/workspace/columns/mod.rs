@@ -14,17 +14,17 @@ use anyhow::Context;
 use uuid::Uuid;
 use wm_common::{
   ColumnBias, ColumnLayout, DefaultLayout, FocusAfterClose, NamedLayout,
-  StackStyle, WorkspaceLayout,
+  StackStyle, VecDequeExt, WorkspaceLayout,
 };
-use wm_platform::{Direction, Rect};
+use wm_platform::{Direction, Point, Rect};
 
 use self::{
   grid::ColumnGrid,
   spec::{
     center_fraction, clamp_center, column_widths, distribute_columns,
     laid_out_shape, next_layout_index, parse_columns_spec,
-    split_spec_list, token_window_counts, with_token_style, ColumnKind,
-    WidthBasis,
+    split_spec_list, token_window_counts, with_swapped_tokens,
+    with_token_style, ColumnKind, WidthBasis,
   },
 };
 use crate::{
@@ -188,18 +188,11 @@ pub fn set_column_stack_style(
 
   let kinds = parse_columns_spec(&layout.spec)?;
   let grid = ColumnGrid::read(&workspace);
-  let filled_tokens =
-    token_window_counts(&kinds, grid.window_count(), &layout.bias)
-      .into_iter()
-      .enumerate()
-      .filter(|(_, count)| *count > 0)
-      .map(|(index, _)| index)
-      .collect::<Vec<_>>();
-
-  let token = grid
-    .find(window.id())
-    .and_then(|(column, _)| filled_tokens.get(column).copied())
-    .filter(|_| filled_tokens.len() == grid.columns.len());
+  let token = grid.find(window.id()).and_then(|(column, _)| {
+    column_tokens(&kinds, &grid, &layout.bias)?
+      .get(column)
+      .copied()
+  });
 
   let Some(token) = token else {
     tracing::warn!(
@@ -839,6 +832,9 @@ pub fn move_window_in_columns(
     }
   };
 
+  // Window swapped into the moved window's slot in another column.
+  let mut displaced = None;
+
   if let Some(target_row) = target_row {
     grid.columns[col].swap(row, target_row);
   } else {
@@ -860,15 +856,25 @@ pub fn move_window_in_columns(
             return Ok(true);
           }
         };
-        // Swap with the nearest window in the target column so both
-        // columns keep their window counts — the center stays a single
-        // window.
-        let target_row =
-          row.min(grid.columns[target_col].len().saturating_sub(1));
+        // Swap with the target column's last focused window, which is
+        // the tab a stack shows and where focus in this direction lands.
+        // Both columns keep their window counts, so the center stays a
+        // single window.
+        let target_column = &grid.columns[target_col];
+        let target_row = workspace
+          .descendant_focus_order()
+          .find_map(|focused| {
+            target_column
+              .iter()
+              .position(|window| window.id() == focused.id())
+          })
+          .unwrap_or(0);
+
         let moved = grid.columns[col][row].clone();
         grid.columns[col][row] =
           grid.columns[target_col][target_row].clone();
         grid.columns[target_col][target_row] = moved;
+        displaced = Some(grid.columns[col][row].clone());
       }
       // Top/bottom of the column, or up/down out of a tabbed column:
       // leave for the workspace of the monitor stacked in this direction
@@ -884,7 +890,158 @@ pub fn move_window_in_columns(
   }
 
   grid.render(&workspace, state, config)?;
+
+  // The displaced window fills the slot the focused window left, so its
+  // column shows it.
+  if let Some((displaced, parent)) = displaced
+    .and_then(|window| window.parent().map(|parent| (window, parent)))
+  {
+    parent
+      .borrow_child_focus_order_mut()
+      .shift_to_index(0, displaced.id());
+  }
+
   focus_container_by_id(&tiling.id(), state)?;
+
+  Ok(true)
+}
+
+/// Index of the spec token each of the grid's columns was laid out from.
+///
+/// Returns `None` when the grid's columns don't line up with the tokens
+/// that hold windows, e.g. when the layout hasn't been applied.
+fn column_tokens(
+  kinds: &[ColumnKind],
+  grid: &ColumnGrid,
+  bias: &ColumnBias,
+) -> Option<Vec<usize>> {
+  let tokens = token_window_counts(kinds, grid.window_count(), bias)
+    .into_iter()
+    .enumerate()
+    .filter(|(_, count)| *count > 0)
+    .map(|(index, _)| index)
+    .collect::<Vec<_>>();
+
+  (tokens.len() == grid.columns.len()).then_some(tokens)
+}
+
+/// Swaps the stacked column holding `window` with the next side column
+/// in `direction`, skipping over the center. The columns trade their
+/// windows, window counts and stack styles, while widths stay with their
+/// slots, so the center stays where it is. The swapped spec is stored as
+/// the workspace's runtime layout, so later reapplies keep the swap.
+///
+/// A column at the edge, or moved up or down, stays where it is.
+///
+/// Returns `false` without changing anything when the workspace has no
+/// effective columns or the window's column isn't stacked, leaving the
+/// caller to move the window instead.
+pub fn move_stacked_column(
+  window: &TilingWindow,
+  direction: &Direction,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  swap_stacked_column(
+    window,
+    |_, grid, col| {
+      let mut side_columns = match direction {
+        Direction::Left => (0..col).rev().collect::<Vec<_>>(),
+        Direction::Right => (col + 1..grid.columns.len()).collect(),
+        Direction::Up | Direction::Down => Vec::new(),
+      }
+      .into_iter()
+      .filter(|&other| Some(other) != grid.center);
+
+      side_columns.next()
+    },
+    state,
+    config,
+  )
+}
+
+/// Swaps the stacked column holding `window` with the side column under
+/// `point`, as [`move_stacked_column`] swaps with its neighbour.
+///
+/// A drop onto the column itself, the center, or off the workspace's
+/// columns changes nothing.
+///
+/// Returns `false` without changing anything when the workspace has no
+/// effective columns or the window's column isn't stacked.
+pub fn drop_stacked_column(
+  window: &TilingWindow,
+  point: &Point,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  swap_stacked_column(
+    window,
+    |workspace, grid, col| {
+      workspace
+        .tiling_children()
+        .position(|column| {
+          column.to_rect().is_ok_and(|rect| {
+            point.x >= rect.x() && point.x < rect.x() + rect.width()
+          })
+        })
+        .filter(|&target| target != col && Some(target) != grid.center)
+    },
+    state,
+    config,
+  )
+}
+
+/// Swaps the stacked column holding `window` with the column that
+/// `pick_target` picks, given the laid out workspace, its grid and the
+/// window's column. See [`move_stacked_column`].
+fn swap_stacked_column(
+  window: &TilingWindow,
+  pick_target: impl FnOnce(&Workspace, &ColumnGrid, usize) -> Option<usize>,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  let workspace = window.workspace().context("No workspace.")?;
+  let Some(layout) = effective_columns(&workspace, config)? else {
+    return Ok(false);
+  };
+
+  // Lay the workspace out first, so its columns line up with the spec's
+  // tokens that hold windows.
+  apply_layout(&workspace, &layout, CenterChoice::Keep, state, config)?;
+
+  let mut grid = ColumnGrid::read(&workspace);
+  let Some((col, _)) = grid.find(window.id()) else {
+    return Ok(false);
+  };
+
+  if grid.styles.get(col).copied().flatten().is_none() {
+    return Ok(false);
+  }
+
+  let Some(target) = pick_target(&workspace, &grid, col) else {
+    return Ok(true);
+  };
+
+  let kinds = parse_columns_spec(&layout.spec)?;
+  let Some(tokens) = column_tokens(&kinds, &grid, &layout.bias) else {
+    tracing::warn!(
+      "Columns don't line up with the layout `{}`.",
+      layout.spec
+    );
+    return Ok(true);
+  };
+
+  let layout = ColumnLayout {
+    spec: with_swapped_tokens(&layout.spec, tokens[col], tokens[target]),
+    ..layout
+  };
+  workspace.set_assigned_layout(Some(WorkspaceLayout::Columns(layout)));
+
+  grid.columns.swap(col, target);
+  grid.styles.swap(col, target);
+  grid.render(&workspace, state, config)?;
+
+  focus_container_by_id(&window.id(), state)?;
 
   Ok(true)
 }
@@ -896,14 +1053,15 @@ mod tests {
     ColumnBias, ColumnLayout, ParsedConfig, StackStyle, StackStyleArg,
     WorkspaceLayout,
   };
-  use wm_platform::{Direction, Rect};
+  use wm_platform::{Direction, Point, Rect};
 
   use super::{
     apply_center, apply_layout, apply_rotate, assign_columns,
-    column_focus_after_close, effective_columns, focused_window_id,
-    grid::ColumnGrid, move_window_in_columns, next_columns_layout,
-    reapply_assigned_columns, set_column_stack_style, store_center_width,
-    unassign_columns, workspace_center_window_id, CenterChoice,
+    column_focus_after_close, drop_stacked_column, effective_columns,
+    focused_window_id, grid::ColumnGrid, move_stacked_column,
+    move_window_in_columns, next_columns_layout, reapply_assigned_columns,
+    set_column_stack_style, store_center_width, unassign_columns,
+    workspace_center_window_id, CenterChoice,
   };
   use crate::{
     commands::{
@@ -917,7 +1075,7 @@ mod tests {
       Monitor, TilingContainer, TilingWindow, WindowContainer, Workspace,
     },
     test_utils::{mock_user_config, mock_wm_state},
-    traits::{CommonGetters, TilingSizeGetters},
+    traits::{CommonGetters, PositionGetters, TilingSizeGetters},
     user_config::UserConfig,
     wm_state::WmState,
   };
@@ -1435,6 +1593,306 @@ mod tests {
       id_grid(&workspace),
       vec![vec![ids[1]], vec![ids[0], ids[2], ids[3]]]
     );
+  }
+
+  /// Id of the window shown by the stack in column `col`.
+  fn shown_tab(workspace: &Workspace, col: usize) -> Option<Uuid> {
+    workspace
+      .tiling_children()
+      .nth(col)
+      .and_then(|column| column.as_split().cloned())
+      .and_then(|stack| stack.active_child())
+      .map(|tab| tab.id())
+  }
+
+  /// Moving into a stacked column swaps with the tab it shows, and moving
+  /// back leaves the displaced window shown. Reapplying the layout keeps
+  /// the shown tab.
+  #[test]
+  fn moves_swap_with_the_shown_tab() {
+    let (mut state, workspace, windows) = setup(4);
+    let config = config_with_default_columns("C,*/s");
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    apply_columns(
+      &workspace,
+      "C,*/s",
+      0.6,
+      &ColumnBias::Left,
+      Some(ids[0]),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    // Show the middle tab, then go back to the center.
+    focus_container_by_id(&ids[2], &mut state).unwrap();
+    focus_container_by_id(&ids[0], &mut state).unwrap();
+
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Keep,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(shown_tab(&workspace, 1), Some(ids[2]));
+
+    let center = WindowContainer::TilingWindow(windows[0].clone());
+    move_window_in_columns(
+      &center,
+      &Direction::Right,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[2]], vec![ids[1], ids[0], ids[3]]]
+    );
+    assert_eq!(shown_tab(&workspace, 1), Some(ids[0]));
+
+    move_window_in_columns(&center, &Direction::Left, &mut state, &config)
+      .unwrap();
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[0]], vec![ids[1], ids[2], ids[3]]]
+    );
+    assert_eq!(shown_tab(&workspace, 1), Some(ids[2]));
+  }
+
+  /// Moving a stacked column swaps it with the next side column past the
+  /// center, taking its stack style along, and the swap survives a
+  /// reapply. At the edge, or up and down, it stays put; an unstacked
+  /// column is left to the window mover.
+  #[test]
+  fn stacked_column_swaps_past_the_center() {
+    let (mut state, workspace, windows) = setup(4);
+    let config = config_with_default_columns("*/t,C,1");
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    apply_columns(
+      &workspace,
+      "*/t,C,1",
+      0.6,
+      &ColumnBias::Left,
+      Some(ids[0]),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[1], ids[2]], vec![ids[0]], vec![ids[3]]]
+    );
+
+    let moved = move_stacked_column(
+      &windows[1],
+      &Direction::Right,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert!(moved);
+
+    let swapped = vec![vec![ids[3]], vec![ids[0]], vec![ids[1], ids[2]]];
+    assert_eq!(id_grid(&workspace), swapped);
+    assert_eq!(
+      ColumnGrid::read(&workspace).styles,
+      vec![None, None, Some(StackStyle::Tabbed)]
+    );
+    assert_eq!(
+      effective_columns(&workspace, &config)
+        .unwrap()
+        .map(|c| c.spec),
+      Some("1,C,*/t".to_string())
+    );
+
+    reapply_assigned_columns(
+      &workspace,
+      CenterChoice::Keep,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert_eq!(id_grid(&workspace), swapped);
+
+    for direction in [Direction::Right, Direction::Up, Direction::Down] {
+      let moved =
+        move_stacked_column(&windows[1], &direction, &mut state, &config)
+          .unwrap();
+      assert!(moved);
+      assert_eq!(id_grid(&workspace), swapped);
+    }
+
+    let moved = move_stacked_column(
+      &windows[3],
+      &Direction::Right,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert!(!moved);
+  }
+
+  /// Center of the workspace's column at `col`.
+  fn column_center(workspace: &Workspace, col: usize) -> Point {
+    workspace
+      .tiling_children()
+      .nth(col)
+      .unwrap()
+      .to_rect()
+      .unwrap()
+      .center_point()
+  }
+
+  /// A stacked column dropped onto a side column swaps with it, while a
+  /// drop onto the center or onto itself changes nothing.
+  #[test]
+  fn stacked_column_drops_onto_the_column_under_the_cursor() {
+    let (mut state, workspace, windows) = setup(4);
+    let config = config_with_default_columns("*/t,C,1");
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    apply_columns(
+      &workspace,
+      "*/t,C,1",
+      0.6,
+      &ColumnBias::Left,
+      Some(ids[0]),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    let point = column_center(&workspace, 2);
+    assert!(
+      drop_stacked_column(&windows[1], &point, &mut state, &config)
+        .unwrap()
+    );
+
+    let swapped = vec![vec![ids[3]], vec![ids[0]], vec![ids[1], ids[2]]];
+    assert_eq!(id_grid(&workspace), swapped);
+
+    for col in [1, 2] {
+      let point = column_center(&workspace, col);
+      assert!(drop_stacked_column(
+        &windows[1],
+        &point,
+        &mut state,
+        &config
+      )
+      .unwrap());
+      assert_eq!(id_grid(&workspace), swapped);
+    }
+  }
+
+  /// Cycling a column through every stack style keeps the focused window
+  /// shown and focused, and moving out of the stack and back returns the
+  /// window to it.
+  #[test]
+  fn style_changes_keep_the_focused_tab_shown() {
+    let (mut state, workspace, windows) = setup(4);
+    let config = config_with_default_columns("C,*");
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    apply_columns(
+      &workspace,
+      "C,*",
+      0.6,
+      &ColumnBias::Left,
+      Some(ids[0]),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    focus_container_by_id(&ids[2], &mut state).unwrap();
+
+    for style in [
+      StackStyleArg::Stacked,
+      StackStyleArg::Tabbed,
+      StackStyleArg::Hidden,
+      StackStyleArg::Split,
+      StackStyleArg::Tabbed,
+    ] {
+      set_column_stack_style(
+        &windows[2],
+        StackStyleChange::Set(style),
+        &mut state,
+        &config,
+      )
+      .unwrap();
+      assert_eq!(focused_window_id(&workspace), Some(ids[2]));
+      assert_eq!(
+        id_grid(&workspace),
+        vec![vec![ids[0]], vec![ids[1], ids[2], ids[3]]]
+      );
+      if style != StackStyleArg::Split {
+        assert_eq!(shown_tab(&workspace, 1), Some(ids[2]));
+      }
+    }
+
+    // Left walks to the first tab, then out to the center; right comes
+    // back into the shown tab's slot.
+    let moved = WindowContainer::TilingWindow(windows[2].clone());
+    for _ in 0..2 {
+      move_window_in_columns(
+        &moved,
+        &Direction::Left,
+        &mut state,
+        &config,
+      )
+      .unwrap();
+    }
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[2]], vec![ids[0], ids[1], ids[3]]]
+    );
+    assert_eq!(shown_tab(&workspace, 1), Some(ids[0]));
+    assert_eq!(focused_window_id(&workspace), Some(ids[2]));
+
+    move_window_in_columns(&moved, &Direction::Right, &mut state, &config)
+      .unwrap();
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[0]], vec![ids[2], ids[1], ids[3]]]
+    );
+    assert_eq!(shown_tab(&workspace, 1), Some(ids[2]));
+    assert_eq!(focused_window_id(&workspace), Some(ids[2]));
+  }
+
+  /// Moving a window up or down its column keeps the column's row
+  /// heights in place, as columns keep their widths.
+  #[test]
+  fn moves_keep_row_heights() {
+    let (mut state, workspace, windows) = setup(3);
+    let config = config_with_default_columns("C,*");
+    let ids = windows.iter().map(CommonGetters::id).collect::<Vec<_>>();
+
+    apply_columns(
+      &workspace,
+      "C,*",
+      0.6,
+      &ColumnBias::Left,
+      Some(ids[0]),
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    windows[1].set_tiling_size(0.7);
+    windows[2].set_tiling_size(0.3);
+
+    let top = WindowContainer::TilingWindow(windows[1].clone());
+    move_window_in_columns(&top, &Direction::Down, &mut state, &config)
+      .unwrap();
+
+    assert_eq!(
+      id_grid(&workspace),
+      vec![vec![ids[0]], vec![ids[2], ids[1]]]
+    );
+    assert!((windows[2].tiling_size() - 0.7).abs() < 1e-6);
+    assert!((windows[1].tiling_size() - 0.3).abs() < 1e-6);
   }
 
   /// Moving a side window into the center displaces the old center out to

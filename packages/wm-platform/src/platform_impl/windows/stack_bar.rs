@@ -9,7 +9,7 @@ use windows::{
   core::{w, PCWSTR},
   Win32::{
     Foundation::{
-      COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+      COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     },
     Graphics::Gdi::{
       BeginPaint, CreateFontIndirectW, CreateSolidBrush, DeleteObject,
@@ -18,22 +18,30 @@ use windows::{
       DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
       PAINTSTRUCT, TRANSPARENT,
     },
-    UI::WindowsAndMessaging::{
-      CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-      GetWindow, LoadCursorW, RegisterClassW, SetWindowPos, ShowWindow,
-      SystemParametersInfoW, GW_HWNDPREV, HWND_TOP, IDC_ARROW,
-      MA_NOACTIVATE, NONCLIENTMETRICSW, SET_WINDOW_POS_FLAGS,
-      SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER,
-      SWP_SHOWWINDOW, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-      WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT,
-      WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    UI::{
+      Input::KeyboardAndMouse::{
+        GetKeyState, ReleaseCapture, SetCapture, VK_MENU,
+      },
+      WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+        GetCursorPos, GetSystemMetrics, GetWindow, GetWindowRect,
+        LoadCursorW, RegisterClassW, SetCursor, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, GW_HWNDPREV, HWND_TOP, IDC_ARROW,
+        IDC_SIZEALL, MA_NOACTIVATE, NONCLIENTMETRICSW,
+        SET_WINDOW_POS_FLAGS, SM_CXDRAG, SM_CYDRAG,
+        SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+      },
     },
   },
 };
 
 use crate::{
-  stack_bar::tab_bounds, Color, Dispatcher, Rect, StackBarClick,
-  StackBarContent, StackBarId, StackBarLayout, WindowId,
+  stack_bar::tab_bounds, Color, Dispatcher, Point, Rect, StackBarContent,
+  StackBarEvent, StackBarId, StackBarLayout, WindowId,
 };
 
 /// Window class of every strip.
@@ -48,24 +56,60 @@ thread_local! {
   static CONTENTS: RefCell<HashMap<isize, StackBarContent>> =
     RefCell::new(HashMap::new());
 
-  /// Where clicks on the strips go: the last `StackBarListener` created
-  /// for this event loop.
-  static CLICK_TX: RefCell<Option<mpsc::UnboundedSender<StackBarClick>>> =
+  /// Where clicks and drags on the strips go: the last
+  /// `StackBarListener` created for this event loop.
+  static EVENT_TX: RefCell<Option<mpsc::UnboundedSender<StackBarEvent>>> =
     const { RefCell::new(None) };
+
+  /// The left button press on a strip being followed, until release.
+  static PRESS: Cell<Option<Press>> = const { Cell::new(None) };
 
   /// Whether `CLASS_NAME` has been registered on this thread.
   static IS_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Sends clicks on the strips of the dispatcher's event loop to
+/// A left button press on a title of a strip.
+#[derive(Clone, Copy)]
+struct Press {
+  /// Index of the pressed title.
+  index: usize,
+
+  /// Where the press happened, in the strip's client coordinates.
+  x: i32,
+  y: i32,
+
+  /// Whether Alt was held, which drags the whole stack.
+  is_alt: bool,
+
+  /// Whether an Alt drag has passed the system drag threshold.
+  is_dragging: bool,
+
+  /// Where the strip sat on screen when pressed, and the window just
+  /// above it in z-order (0 when it was on top), to put it back after an
+  /// Alt drag.
+  origin: (i32, i32),
+  prev_hwnd: isize,
+}
+
+/// Sends clicks and drags on the strips of the dispatcher's event loop to
 /// `event_tx`. Implements [`StackBarListener::new`].
-pub(crate) fn listen_for_stack_bar_clicks(
-  event_tx: mpsc::UnboundedSender<StackBarClick>,
+pub(crate) fn listen_for_stack_bar_events(
+  event_tx: mpsc::UnboundedSender<StackBarEvent>,
   dispatcher: &Dispatcher,
 ) -> crate::Result<()> {
   dispatcher.dispatch_sync(move || {
-    CLICK_TX.with(|click_tx| *click_tx.borrow_mut() = Some(event_tx));
+    EVENT_TX.with(|tx| *tx.borrow_mut() = Some(event_tx));
   })
+}
+
+/// Sends `event` to the listener, if there is one.
+fn send_event(event: StackBarEvent) {
+  EVENT_TX.with(|tx| {
+    if let Some(tx) = tx.borrow().as_ref() {
+      // The listener is gone only while the WM shuts down.
+      let _ = tx.send(event);
+    }
+  });
 }
 
 /// Platform-specific implementation of [`StackBar`].
@@ -219,6 +263,13 @@ fn create_window() -> crate::Result<isize> {
 }
 
 /// Window procedure of the strips.
+///
+/// Pressing a title shows its window. Dragging the title past the system
+/// drag threshold pulls the window out of the stack, and dragging with Alt
+/// held moves the whole stack to where the button is released.
+///
+/// SAFETY: Called by Windows on the event loop thread with a valid `hwnd`
+/// of a strip, which the calls below act on.
 #[allow(clippy::cast_possible_wrap)]
 unsafe extern "system" fn window_proc(
   hwnd: HWND,
@@ -226,28 +277,106 @@ unsafe extern "system" fn window_proc(
   wparam: WPARAM,
   lparam: LPARAM,
 ) -> LRESULT {
+  let bar_id = StackBarId(hwnd.0);
+
   match msg {
     // Clicking must never take focus from the windows.
     WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
     WM_LBUTTONDOWN => {
-      #[allow(clippy::cast_possible_truncation)]
-      let (x, y) = (
-        i32::from((lparam.0 & 0xffff) as i16),
-        i32::from(((lparam.0 >> 16) & 0xffff) as i16),
-      );
+      let (x, y) = client_point(lparam);
 
       if let Some(index) = clicked_index(hwnd, x, y) {
-        let click = StackBarClick {
-          bar_id: StackBarId(hwnd.0),
-          index,
-        };
+        let is_alt = GetKeyState(VK_MENU.0.into()) < 0;
 
-        CLICK_TX.with(|click_tx| {
-          if let Some(click_tx) = click_tx.borrow().as_ref() {
-            // The listener is gone only while the WM shuts down.
-            let _ = click_tx.send(click);
-          }
+        // An Alt press only grabs the stack, so the shown tab stays.
+        if !is_alt {
+          send_event(StackBarEvent::Clicked { bar_id, index });
+        }
+
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &raw mut rect);
+
+        PRESS.set(Some(Press {
+          index,
+          x,
+          y,
+          is_alt,
+          is_dragging: false,
+          origin: (rect.left, rect.top),
+          prev_hwnd: GetWindow(hwnd, GW_HWNDPREV).0,
+        }));
+
+        // Keep receiving mouse moves once the cursor leaves the strip.
+        SetCapture(hwnd);
+      }
+
+      LRESULT(0)
+    }
+    WM_MOUSEMOVE => {
+      let Some(mut press) = PRESS.get() else {
+        return LRESULT(0);
+      };
+
+      // The strip follows the cursor during an Alt drag, held where it
+      // was grabbed, to show what is being dragged.
+      if press.is_dragging {
+        follow_cursor(hwnd, &press);
+        return LRESULT(0);
+      }
+
+      let (x, y) = client_point(lparam);
+      let is_past_threshold = (x - press.x).abs()
+        > GetSystemMetrics(SM_CXDRAG)
+        || (y - press.y).abs() > GetSystemMetrics(SM_CYDRAG);
+
+      if !is_past_threshold {
+        return LRESULT(0);
+      }
+
+      if press.is_alt {
+        press.is_dragging = true;
+        PRESS.set(Some(press));
+        SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
+        follow_cursor(hwnd, &press);
+      } else {
+        // The window's own move loop takes over the held button.
+        PRESS.set(None);
+        let _ = ReleaseCapture();
+        send_event(StackBarEvent::TitleDragged {
+          bar_id,
+          index: press.index,
         });
+      }
+
+      LRESULT(0)
+    }
+    WM_LBUTTONUP => {
+      if let Some(press) = PRESS.take() {
+        let _ = ReleaseCapture();
+
+        if press.is_dragging {
+          // Wherever the stack lands, its strip is moved there with it.
+          return_to_origin(hwnd, &press);
+        }
+
+        let mut point = POINT::default();
+        if press.is_dragging && GetCursorPos(&raw mut point).is_ok() {
+          send_event(StackBarEvent::Dropped {
+            bar_id,
+            position: Point {
+              x: point.x,
+              y: point.y,
+            },
+          });
+        }
+      }
+
+      LRESULT(0)
+    }
+    // Losing the capture to another window cancels the drag.
+    WM_CAPTURECHANGED => {
+      if let Some(press) = PRESS.take().filter(|press| press.is_dragging) {
+        return_to_origin(hwnd, &press);
       }
 
       LRESULT(0)
@@ -260,6 +389,59 @@ unsafe extern "system" fn window_proc(
     }
     _ => DefWindowProcW(hwnd, msg, wparam, lparam),
   }
+}
+
+/// Moves the strip, on top of other windows, so the point `press` grabbed
+/// sits under the cursor.
+fn follow_cursor(hwnd: HWND, press: &Press) {
+  let mut cursor = POINT::default();
+
+  // SAFETY: `cursor` is a valid out pointer, and `hwnd` is a strip window
+  // owned by this thread.
+  unsafe {
+    if GetCursorPos(&raw mut cursor).is_ok() {
+      let _ = SetWindowPos(
+        hwnd,
+        HWND_TOP,
+        cursor.x - press.x,
+        cursor.y - press.y,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOACTIVATE,
+      );
+    }
+  }
+}
+
+/// Puts the strip back where, and at the z-order, it sat when `press`
+/// grabbed it.
+fn return_to_origin(hwnd: HWND, press: &Press) {
+  let insert_after = match press.prev_hwnd {
+    0 => HWND_TOP,
+    prev => HWND(prev),
+  };
+
+  // SAFETY: `hwnd` is a strip window owned by this thread.
+  let _ = unsafe {
+    SetWindowPos(
+      hwnd,
+      insert_after,
+      press.origin.0,
+      press.origin.1,
+      0,
+      0,
+      SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+  };
+}
+
+/// Point in client coordinates that a mouse message's `lparam` carries.
+#[allow(clippy::cast_possible_truncation)]
+fn client_point(lparam: LPARAM) -> (i32, i32) {
+  (
+    i32::from((lparam.0 & 0xffff) as i16),
+    i32::from(((lparam.0 >> 16) & 0xffff) as i16),
+  )
 }
 
 /// Size of the strip's client area.

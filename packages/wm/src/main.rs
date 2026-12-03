@@ -207,9 +207,9 @@ async fn start_wm(
         tracing::debug!("Received window event: {:?}", event);
         wm.process_event(PlatformEvent::Window(event), &mut config)
       },
-      Some(click) = stack_bar_listener.next_event() => {
-        tracing::debug!("Received stack bar click: {:?}", click);
-        wm.process_event(PlatformEvent::StackBarClicked(click), &mut config)
+      Some(event) = stack_bar_listener.next_event() => {
+        tracing::debug!("Received stack bar event: {:?}", event);
+        wm.process_event(PlatformEvent::StackBar(event), &mut config)
       },
       Some(()) = display_listener.next_event() => {
         tracing::debug!("Received display settings changed event.");

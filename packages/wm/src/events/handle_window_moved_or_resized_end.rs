@@ -1,4 +1,5 @@
 use anyhow::Context;
+use uuid::Uuid;
 use wm_common::{
   try_warn, FullscreenStateConfig, TilingDirection, WindowState,
 };
@@ -15,8 +16,8 @@ use crate::{
   },
   events::update_floating_window_position,
   models::{
-    DirectionContainer, NonTilingWindow, SplitContainer, TilingContainer,
-    WindowContainer, Workspace,
+    Container, DirectionContainer, NonTilingWindow, SplitContainer,
+    TilingContainer, WindowContainer, Workspace,
   },
   traits::{
     CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
@@ -216,7 +217,6 @@ fn reapply_columns_after_drop(
 
 /// Handles transition from temporary floating window to tiling window on
 /// drag end.
-#[allow(clippy::too_many_lines)]
 fn drop_as_tiling_window(
   moved_window: &NonTilingWindow,
   state: &mut WmState,
@@ -234,30 +234,19 @@ fn drop_as_tiling_window(
     .or_else(|| moved_window.workspace())
     .context("Couldn't find workspace for window drop.")?;
 
-  // Get the workspace, split containers, and other windows under the
-  // dragged window.
-  let containers_at_pos = state
-    .containers_at_point(&mouse_workspace.clone().into(), &mouse_pos)
-    .into_iter()
-    .filter(|container| container.id() != moved_window.id());
-
-  // Get the deepest direction container under the dragged window.
-  let target_parent: DirectionContainer = containers_at_pos
-    .filter_map(|container| container.as_direction_container().ok())
-    .fold(mouse_workspace.into(), |acc, container| {
-      if container.ancestors().count() > acc.ancestors().count() {
-        container
-      } else {
-        acc
-      }
-    });
+  let target = find_drop_target(
+    &mouse_workspace,
+    &mouse_pos,
+    moved_window.id(),
+    state,
+  )?;
 
   // If the target parent has no children (i.e. an empty workspace), then
   // add the window directly.
-  if target_parent.tiling_children().count() == 0 {
+  if target.sibling.is_none() {
     move_container_within_tree(
       &moved_window.clone().into(),
-      &target_parent.clone().into(),
+      &target.parent.clone().into(),
       0,
       state,
     )?;
@@ -272,25 +261,6 @@ fn drop_as_tiling_window(
     );
   }
 
-  let nearest_container = target_parent
-    .children()
-    .into_iter()
-    .filter_map(|container| container.as_tiling_container().ok())
-    .try_fold(None, |acc: Option<TilingContainer>, container| match acc {
-      Some(acc) => {
-        let is_nearer = acc.to_rect()?.distance_to_point(&mouse_pos)
-          < container.to_rect()?.distance_to_point(&mouse_pos);
-
-        anyhow::Ok(Some(if is_nearer { acc } else { container }))
-      }
-      None => Ok(Some(container)),
-    })?
-    .context("No nearest container.")?;
-
-  let tiling_direction = target_parent.tiling_direction();
-  let drop_position =
-    drop_position(&mouse_pos, &nearest_container.to_rect()?);
-
   let moved_window = update_window_state(
     moved_window.clone().into(),
     WindowState::Tiling,
@@ -298,7 +268,173 @@ fn drop_as_tiling_window(
     config,
   )?;
 
-  let should_split = nearest_container.is_tiling_window()
+  insert_at_drop_target(
+    &moved_window.as_tiling_container()?,
+    target,
+    state,
+    config,
+  )?;
+
+  Ok(moved_window)
+}
+
+/// Moves `stack`, dragged by its title strip with Alt held, to where it
+/// was released at `point`, by the same rules as a dropped window.
+///
+/// Dropped onto itself, it stays put.
+pub fn drop_stack(
+  stack: &SplitContainer,
+  point: &Point,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  if stack.to_rect()?.contains_point(point) {
+    return Ok(());
+  }
+
+  tracing::info!("Stack dropped: {}", stack.id());
+
+  let source_workspace = stack.workspace().context("No workspace.")?;
+  let workspace = state
+    .monitor_at_point(point)
+    .and_then(|monitor| monitor.displayed_workspace())
+    .unwrap_or_else(|| source_workspace.clone());
+
+  let target = find_drop_target(&workspace, point, stack.id(), state)?;
+  insert_at_drop_target(&stack.clone().into(), target, state, config)?;
+
+  // The windows left behind fill the stack's old space.
+  state
+    .pending_sync
+    .queue_container_to_redraw(source_workspace);
+
+  reapply_assigned_columns(&workspace, CenterChoice::Keep, state, config)
+    .map(|_| ())
+}
+
+/// Where a dragged container lands in the tiling tree.
+struct DropTarget {
+  /// Direction container the dragged container joins.
+  parent: DirectionContainer,
+
+  /// Child of `parent` the drop lands next to, and on which of its sides.
+  /// `None` when `parent` has no tiling children.
+  sibling: Option<(TilingContainer, DropPosition)>,
+
+  /// Whether the drop landed on a stack's title strip, so the dragged
+  /// container joins the stack as a tab.
+  is_stack_drop: bool,
+}
+
+/// Finds where a container dragged to `point` on `workspace` lands. The
+/// dragged container (`dragged_id`) and everything in it are ignored.
+fn find_drop_target(
+  workspace: &Workspace,
+  point: &Point,
+  dragged_id: Uuid,
+  state: &WmState,
+) -> anyhow::Result<DropTarget> {
+  // Get the workspace, split containers, and other windows under the
+  // cursor.
+  let containers_at_pos = state
+    .containers_at_point(&workspace.clone().into(), point)
+    .into_iter()
+    .filter(|container| {
+      !container
+        .self_and_ancestors()
+        .any(|ancestor| ancestor.id() == dragged_id)
+    });
+
+  // Get the deepest direction container under the cursor.
+  let deepest: DirectionContainer = containers_at_pos
+    .filter_map(|container| container.as_direction_container().ok())
+    .fold(workspace.clone().into(), |acc, container| {
+      if container.ancestors().count() > acc.ancestors().count() {
+        container
+      } else {
+        acc
+      }
+    });
+
+  // A stack is dropped onto as a whole, ignoring any splits inside it:
+  // its title strip takes the container as a tab after the shown one,
+  // while its body places the container beside the stack, as it would
+  // beside a window.
+  let stack = outermost_stack(&deepest);
+  let is_stack_drop = match &stack {
+    Some(stack) => strip_contains(stack, point)?,
+    None => false,
+  };
+
+  let (parent, sibling) = match stack {
+    Some(stack) if is_stack_drop => {
+      let shown_tab = stack.active_child();
+      (stack.into(), shown_tab)
+    }
+    Some(stack) => {
+      let parent = stack
+        .parent()
+        .and_then(|parent| parent.as_direction_container().ok())
+        .context("Stack has no direction container parent.")?;
+
+      (parent, Some(stack.into()))
+    }
+    None => (deepest, None),
+  };
+
+  let sibling = match sibling {
+    Some(sibling) => Some(sibling),
+    None => nearest_child(&parent, point, dragged_id)?,
+  };
+
+  let sibling = sibling
+    .map(|sibling| {
+      let position = drop_position(point, &sibling.to_rect()?);
+      anyhow::Ok((sibling, position))
+    })
+    .transpose()?;
+
+  Ok(DropTarget {
+    parent,
+    sibling,
+    is_stack_drop,
+  })
+}
+
+/// Moves `container` into the tree at `target`, splitting with the
+/// sibling when dropped on its side across the parent's direction.
+fn insert_at_drop_target(
+  container: &TilingContainer,
+  target: DropTarget,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let DropTarget {
+    parent,
+    sibling,
+    is_stack_drop,
+  } = target;
+
+  let Some((sibling, drop_position)) = sibling else {
+    move_container_within_tree(
+      &container.clone().into(),
+      &parent.clone().into(),
+      0,
+      state,
+    )?;
+
+    state.pending_sync.queue_container_to_redraw(parent);
+    return Ok(());
+  };
+
+  let tiling_direction = parent.tiling_direction();
+
+  // Only a window or a whole stack is split around; a drop beside a
+  // plain split goes next to it.
+  let is_stack = sibling.as_split().is_some_and(SplitContainer::is_stack);
+
+  let should_split = !is_stack_drop
+    && (sibling.is_tiling_window() || is_stack)
     && match tiling_direction {
       TilingDirection::Horizontal => {
         drop_position == DropPosition::Top
@@ -318,8 +454,8 @@ fn drop_as_tiling_window(
 
     wrap_in_split_container(
       &split_container,
-      &target_parent.clone().into(),
-      &[nearest_container],
+      &parent.clone().into(),
+      &[sibling],
     )?;
 
     let target_index = match drop_position {
@@ -328,28 +464,89 @@ fn drop_as_tiling_window(
     };
 
     move_container_within_tree(
-      &moved_window.clone().into(),
+      &container.clone().into(),
       &split_container.into(),
       target_index,
       state,
     )?;
   } else {
-    let target_index = match drop_position {
-      DropPosition::Top | DropPosition::Left => nearest_container.index(),
-      _ => nearest_container.index() + 1,
+    let mut target_index = match drop_position {
+      _ if is_stack_drop => sibling.index() + 1,
+      DropPosition::Top | DropPosition::Left => sibling.index(),
+      _ => sibling.index() + 1,
     };
 
+    // The index counts the container itself while it is still a child
+    // of the parent, before the sibling.
+    let parent_container: Container = parent.clone().into();
+    if container.parent().as_ref() == Some(&parent_container)
+      && container.index() < target_index
+    {
+      target_index -= 1;
+    }
+
     move_container_within_tree(
-      &moved_window.clone().into(),
-      &target_parent.clone().into(),
+      &container.clone().into(),
+      &parent_container,
       target_index,
       state,
     )?;
   }
 
-  state.pending_sync.queue_container_to_redraw(target_parent);
+  state.pending_sync.queue_container_to_redraw(parent);
 
-  Ok(moved_window)
+  Ok(())
+}
+
+/// Tiling child of `parent` nearest to `point`, other than the one with
+/// `excluded_id`. `None` when there is no such child.
+fn nearest_child(
+  parent: &DirectionContainer,
+  point: &Point,
+  excluded_id: Uuid,
+) -> anyhow::Result<Option<TilingContainer>> {
+  parent
+    .children()
+    .into_iter()
+    .filter(|container| container.id() != excluded_id)
+    .filter_map(|container| container.as_tiling_container().ok())
+    .try_fold(None, |acc: Option<TilingContainer>, container| match acc {
+      Some(acc) => {
+        let is_nearer = acc.to_rect()?.distance_to_point(point)
+          < container.to_rect()?.distance_to_point(point);
+
+        anyhow::Ok(Some(if is_nearer { acc } else { container }))
+      }
+      None => Ok(Some(container)),
+    })
+}
+
+/// Outermost stack holding `container` (or `container` itself), if any.
+///
+/// Splits inside a stack are hidden behind its shown tab, so drops go to
+/// the outermost stack.
+fn outermost_stack(
+  container: &DirectionContainer,
+) -> Option<SplitContainer> {
+  container
+    .self_and_ancestors()
+    .filter_map(|ancestor| ancestor.as_split().cloned())
+    .filter(SplitContainer::is_stack)
+    .last()
+}
+
+/// Whether `point` lies on the title strip of `stack`.
+///
+/// Always `false` for a stack without a strip (hidden stacks, and every
+/// stack on macOS).
+fn strip_contains(
+  stack: &SplitContainer,
+  point: &Point,
+) -> anyhow::Result<bool> {
+  let rect = stack.to_rect()?;
+  let strip_height = stack.strip_height().min(rect.height());
+
+  Ok(point.y >= rect.y() && point.y < rect.y() + strip_height)
 }
 
 /// Represents where the window was dropped over another.
@@ -406,9 +603,106 @@ fn dropped_onto_center(
 
 #[cfg(test)]
 mod tests {
-  use wm_platform::Rect;
+  use wm_common::{StackStyle, TilingDirection};
+  use wm_platform::{Point, Rect};
 
-  use super::dropped_onto_center;
+  use super::{drop_stack, dropped_onto_center};
+  use crate::{
+    commands::container::attach_container,
+    models::{Monitor, SplitContainer, TilingWindow, Workspace},
+    test_utils::{mock_user_config, mock_wm_state},
+    traits::{CommonGetters, PositionGetters, TilingDirectionGetters},
+  };
+
+  /// Ids of the children of `container`.
+  fn child_ids(container: &impl CommonGetters) -> Vec<uuid::Uuid> {
+    container.children().iter().map(CommonGetters::id).collect()
+  }
+
+  /// Point just inside the left (or right) edge of `window`, halfway
+  /// down.
+  fn edge_point(window: &TilingWindow, is_right: bool) -> Point {
+    let rect = window.to_rect().unwrap();
+    let x = if is_right {
+      rect.x() + rect.width() - 5
+    } else {
+      rect.x() + 5
+    };
+
+    Point {
+      x,
+      y: rect.center_point().y,
+    }
+  }
+
+  /// A stack dropped beside a window lands on that side of it, stays put
+  /// when dropped onto itself, and splits with a window when dropped on
+  /// its bottom.
+  #[test]
+  fn stack_drops_like_a_window() {
+    let mut state = mock_wm_state();
+    let config = mock_user_config();
+
+    let outside = TilingWindow::mock().call();
+    let other = TilingWindow::mock().call();
+    let stack = SplitContainer::mock()
+      .tiling_containers(vec![
+        TilingWindow::mock().call().into(),
+        TilingWindow::mock().call().into(),
+      ])
+      .call();
+    stack.set_stack_style(Some(StackStyle::Tabbed));
+
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![
+        outside.clone().into(),
+        stack.clone().into(),
+        other.clone().into(),
+      ])
+      .call();
+    workspace.set_tiling_direction(TilingDirection::Horizontal);
+
+    let monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+    attach_container(
+      &monitor.into(),
+      &state.root_container.clone().into(),
+      None,
+    )
+    .unwrap();
+
+    let point = edge_point(&other, true);
+    drop_stack(&stack, &point, &mut state, &config).unwrap();
+    assert_eq!(
+      child_ids(&workspace),
+      vec![outside.id(), other.id(), stack.id()]
+    );
+
+    let point = stack.to_rect().unwrap().center_point();
+    drop_stack(&stack, &point, &mut state, &config).unwrap();
+    assert_eq!(
+      child_ids(&workspace),
+      vec![outside.id(), other.id(), stack.id()]
+    );
+
+    let point = edge_point(&outside, false);
+    drop_stack(&stack, &point, &mut state, &config).unwrap();
+    assert_eq!(
+      child_ids(&workspace),
+      vec![stack.id(), outside.id(), other.id()]
+    );
+
+    let rect = other.to_rect().unwrap();
+    let point = Point {
+      x: rect.center_point().x,
+      y: rect.y() + rect.height() - 5,
+    };
+    drop_stack(&stack, &point, &mut state, &config).unwrap();
+
+    let split = other.parent().unwrap();
+    assert_eq!(child_ids(&workspace), vec![outside.id(), split.id()]);
+    assert_eq!(child_ids(&split), vec![other.id(), stack.id()]);
+  }
 
   /// A center column spanning x in `[600, 1000)`.
   fn center() -> Rect {

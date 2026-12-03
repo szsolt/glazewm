@@ -463,41 +463,63 @@ pub struct InvokeRotateCommand {
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Serialize)]
-#[group(required = true, multiple = false)]
+// Exactly one target is required; `--stack` is a modifier for
+// `--direction`, so it sits outside the target group.
+#[group(skip)]
+#[command(group(
+  clap::ArgGroup::new("target").required(true).multiple(false)
+))]
 #[allow(clippy::struct_excessive_bools)]
 pub struct InvokeMoveCommand {
   /// Direction to move the window.
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub direction: Option<Direction>,
 
   /// Move window to workspace in specified direction.
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub workspace_in_direction: Option<Direction>,
 
   /// Name of workspace to move the window.
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub workspace: Option<String>,
 
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub next_active_workspace: bool,
 
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub prev_active_workspace: bool,
 
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub next_workspace: bool,
 
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub prev_workspace: bool,
 
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub next_active_workspace_on_monitor: bool,
 
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub prev_active_workspace_on_monitor: bool,
 
-  #[clap(long)]
+  #[clap(long, group = "target")]
   pub recent_workspace: bool,
+
+  /// With `--direction`, move the outermost stack holding the window as
+  /// one unit instead of the window. On a columns workspace, this swaps
+  /// the window's whole column with the next side column. Moves the
+  /// window as usual when it is not in a stack.
+  #[clap(long, conflicts_with_all = [
+    "workspace_in_direction",
+    "workspace",
+    "next_active_workspace",
+    "prev_active_workspace",
+    "next_workspace",
+    "prev_workspace",
+    "next_active_workspace_on_monitor",
+    "prev_active_workspace_on_monitor",
+    "recent_workspace",
+  ])]
+  pub stack: bool,
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Serialize)]
@@ -547,4 +569,38 @@ pub struct InvokeUpdateWorkspaceConfig {
 
   #[clap(long)]
   pub keep_alive: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+  use clap::Parser;
+
+  use super::InvokeCommand;
+
+  /// Parses a command the way the user config does.
+  fn parse(command: &str) -> Result<InvokeCommand, clap::Error> {
+    InvokeCommand::try_parse_from(
+      std::iter::once("").chain(command.split_whitespace()),
+    )
+  }
+
+  #[test]
+  fn move_stack_flag_needs_a_direction() {
+    let Ok(InvokeCommand::Move(args)) =
+      parse("move --direction left --stack")
+    else {
+      panic!("`move --direction left --stack` should parse.");
+    };
+    assert!(args.stack);
+
+    assert!(parse("move --stack").is_err());
+    assert!(parse("move --workspace 1 --stack").is_err());
+  }
+
+  #[test]
+  fn move_takes_exactly_one_target() {
+    assert!(parse("move").is_err());
+    assert!(parse("move --direction left --workspace 1").is_err());
+    assert!(parse("move --next-workspace").is_ok());
+  }
 }

@@ -215,4 +215,35 @@ mod tests {
       assert_eq!(target, Some(a.into()));
     }
   }
+
+  #[test]
+  fn entering_a_stack_from_outside_lands_on_its_shown_tab() {
+    for (style, direction) in [
+      (StackStyle::Tabbed, Direction::Right),
+      (StackStyle::Stacked, Direction::Down),
+      (StackStyle::Hidden, Direction::Down),
+    ] {
+      let outside = TilingWindow::mock().call();
+      let a = TilingWindow::mock().call();
+      let b = TilingWindow::mock().call();
+      let c = TilingWindow::mock().call();
+      let split = SplitContainer::mock()
+        .tiling_containers(vec![a.into(), b.clone().into(), c.into()])
+        .call();
+      let workspace = Workspace::mock()
+        .tiling_containers(vec![
+          outside.clone().into(),
+          split.clone().into(),
+        ])
+        .call();
+      split.set_stack_style(Some(style));
+      workspace
+        .set_tiling_direction(TilingDirection::from_direction(&direction));
+      set_focused_descendant(&b.clone().into(), None);
+
+      let target =
+        tiling_focus_target(&outside.into(), &direction).unwrap();
+      assert_eq!(target, Some(b.into()));
+    }
+  }
 }

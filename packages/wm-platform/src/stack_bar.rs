@@ -1,6 +1,6 @@
 use tokio::sync::mpsc;
 
-use crate::{platform_impl, Color, Dispatcher, Rect, WindowId};
+use crate::{platform_impl, Color, Dispatcher, Point, Rect, WindowId};
 
 /// How a `StackBar` lays out its titles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,15 +38,23 @@ pub struct StackBarContent {
   pub attention_color: Color,
 }
 
-/// Identifies a `StackBar` in click events.
+/// Identifies a `StackBar` in its events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StackBarId(pub isize);
 
-/// A click on the title at `index` of the bar with `bar_id`.
-#[derive(Clone, Copy, Debug)]
-pub struct StackBarClick {
-  pub bar_id: StackBarId,
-  pub index: usize,
+/// What the user did with the mouse on the bar with `bar_id`.
+#[derive(Clone, Debug)]
+pub enum StackBarEvent {
+  /// The title at `index` was clicked.
+  Clicked { bar_id: StackBarId, index: usize },
+
+  /// The title at `index` was dragged away, to pull its window out of
+  /// the stack. The left button is still held.
+  TitleDragged { bar_id: StackBarId, index: usize },
+
+  /// The bar was dragged with Alt held and released at `position`, to
+  /// move the whole stack there.
+  Dropped { bar_id: StackBarId, position: Point },
 }
 
 /// A strip of window titles drawn above a stack of windows.
@@ -69,7 +77,7 @@ impl StackBar {
     })
   }
 
-  /// Id that click events for this strip carry.
+  /// Id that events for this strip carry.
   #[must_use]
   pub fn id(&self) -> StackBarId {
     self.inner.id()
@@ -92,26 +100,25 @@ impl StackBar {
   }
 }
 
-/// Listens for clicks on the titles of every `StackBar` of an event
-/// loop.
+/// Listens for clicks and drags on every `StackBar` of an event loop.
 ///
-/// An event loop sends its clicks to one listener: the one created last.
+/// An event loop sends its events to one listener: the one created last.
 pub struct StackBarListener {
-  event_rx: mpsc::UnboundedReceiver<StackBarClick>,
+  event_rx: mpsc::UnboundedReceiver<StackBarEvent>,
 }
 
 impl StackBarListener {
   /// Creates a new [`StackBarListener`].
   pub fn new(dispatcher: &Dispatcher) -> crate::Result<Self> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    platform_impl::listen_for_stack_bar_clicks(event_tx, dispatcher)?;
+    platform_impl::listen_for_stack_bar_events(event_tx, dispatcher)?;
     Ok(Self { event_rx })
   }
 
-  /// Returns the next title click.
+  /// Returns the next click or drag.
   ///
   /// Returns `None` if the channel has been closed.
-  pub async fn next_event(&mut self) -> Option<StackBarClick> {
+  pub async fn next_event(&mut self) -> Option<StackBarEvent> {
     self.event_rx.recv().await
   }
 }

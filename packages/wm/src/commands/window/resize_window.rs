@@ -13,75 +13,15 @@ pub fn resize_window(
   height_delta: Option<LengthValue>,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
-  let window_rect = window.to_rect()?;
+  let target_width = width_delta
+    .map(|delta| target_length(window, &delta, true))
+    .transpose()?
+    .flatten();
 
-  let target_width = match width_delta {
-    Some(delta) => {
-      let parent_width = match window.as_tiling_container() {
-        Ok(tiling_window) => tiling_window
-          .container_to_resize(true)?
-          .and_then(|container| container.parent())
-          .and_then(|parent| {
-            parent.to_rect().ok().map(|rect| rect.width())
-          })
-          .and_then(|parent_width| {
-            let (horizontal_gap, _) = tiling_window.inner_gaps().ok()?;
-
-            #[allow(
-              clippy::cast_possible_wrap,
-              clippy::cast_possible_truncation
-            )]
-            Some(
-              parent_width
-                - horizontal_gap
-                  * tiling_window.tiling_siblings().count() as i32,
-            )
-          }),
-        _ => window.parent().and_then(|parent| {
-          parent.to_rect().ok().map(|rect| rect.width())
-        }),
-      };
-
-      parent_width.map(|parent_width| {
-        window_rect.width() + delta.to_px(parent_width, None)
-      })
-    }
-    _ => None,
-  };
-
-  let target_height = match height_delta {
-    Some(delta) => {
-      let parent_height = match window.as_tiling_container() {
-        Ok(tiling_window) => tiling_window
-          .container_to_resize(false)?
-          .and_then(|container| container.parent())
-          .and_then(|parent| {
-            parent.to_rect().ok().map(|rect| rect.height())
-          })
-          .and_then(|parent_height| {
-            let (_, vertical_gap) = tiling_window.inner_gaps().ok()?;
-
-            #[allow(
-              clippy::cast_possible_wrap,
-              clippy::cast_possible_truncation
-            )]
-            Some(
-              parent_height
-                - vertical_gap
-                  * tiling_window.tiling_siblings().count() as i32,
-            )
-          }),
-        _ => window.parent().and_then(|parent| {
-          parent.to_rect().ok().map(|rect| rect.height())
-        }),
-      };
-
-      parent_height.map(|parent_height| {
-        window_rect.height() + delta.to_px(parent_height, None)
-      })
-    }
-    _ => None,
-  };
+  let target_height = height_delta
+    .map(|delta| target_length(window, &delta, false))
+    .transpose()?
+    .flatten();
 
   set_window_size(
     window.clone(),
@@ -91,4 +31,58 @@ pub fn resize_window(
   )?;
 
   Ok(())
+}
+
+/// Length in pixels that the window should have after growing by `delta`.
+///
+/// For a tiling window, the delta is relative to the parent of the
+/// container that gets resized (less its inner gaps), which can be an
+/// ancestor such as a stack.
+///
+/// Returns `None` if the window cannot be resized in that dimension.
+fn target_length(
+  window: &WindowContainer,
+  delta: &LengthValue,
+  is_width_resize: bool,
+) -> anyhow::Result<Option<i32>> {
+  let length = |rect: wm_platform::Rect| {
+    if is_width_resize {
+      rect.width()
+    } else {
+      rect.height()
+    }
+  };
+
+  let Ok(tiling_window) = window.as_tiling_container() else {
+    let window_length = length(window.to_rect()?);
+    return Ok(window.parent().and_then(|parent| {
+      let parent_length = length(parent.to_rect().ok()?);
+      Some(window_length + delta.to_px(parent_length, None))
+    }));
+  };
+
+  let Some(container) =
+    tiling_window.container_to_resize(is_width_resize)?
+  else {
+    return Ok(None);
+  };
+
+  let Some(parent) = container.parent() else {
+    return Ok(None);
+  };
+
+  let (horizontal_gap, vertical_gap) = container.inner_gaps()?;
+  let gap = if is_width_resize {
+    horizontal_gap
+  } else {
+    vertical_gap
+  };
+
+  #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+  let parent_length = length(parent.to_rect()?)
+    - gap * container.tiling_siblings().count() as i32;
+
+  Ok(Some(
+    length(window.to_rect()?) + delta.to_px(parent_length, None),
+  ))
 }

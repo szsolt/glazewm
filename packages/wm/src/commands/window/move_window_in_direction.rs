@@ -35,7 +35,7 @@ pub fn move_window_in_direction(
 ) -> anyhow::Result<()> {
   match window {
     WindowContainer::TilingWindow(window) => {
-      move_tiling_window(window, direction, state, config)
+      move_tiling_container(window.into(), direction, state, config)
     }
     WindowContainer::NonTilingWindow(non_tiling_window) => {
       match non_tiling_window.state() {
@@ -54,8 +54,38 @@ pub fn move_window_in_direction(
   }
 }
 
-fn move_tiling_window(
-  window_to_move: TilingWindow,
+/// Moves the outermost stack holding `window` one step in `direction`, as
+/// a single unit, the way a tiling window moves.
+///
+/// A stack at the monitor's edge stays where it is.
+///
+/// Returns `false` without moving anything when `window` is not in a
+/// stack.
+pub fn move_stack_in_direction(
+  window: &TilingWindow,
+  direction: &Direction,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  let Some(stack) = window
+    .ancestors()
+    .filter_map(|ancestor| ancestor.as_split().cloned())
+    .filter(SplitContainer::is_stack)
+    .last()
+  else {
+    return Ok(false);
+  };
+
+  move_tiling_container(stack.into(), direction, state, config)?;
+
+  Ok(true)
+}
+
+/// Moves a tiling window, or a whole stack, one step in `direction`:
+/// swapping with or entering its sibling, or climbing to an ancestor that
+/// tiles in that direction.
+fn move_tiling_container(
+  window_to_move: TilingContainer,
   direction: &Direction,
   state: &mut WmState,
   config: &UserConfig,
@@ -70,8 +100,10 @@ fn move_tiling_window(
     }
   }
 
+  // The parent, not `direction_container`, which is a stack itself.
   let parent = window_to_move
-    .direction_container()
+    .parent()
+    .and_then(|parent| parent.as_direction_container().ok())
     .context("No direction container.")?;
 
   let has_matching_tiling_direction = parent.tiling_direction()
@@ -91,17 +123,18 @@ fn move_tiling_window(
     }
   }
 
-  // Attempt to move the window to workspace in given direction.
+  // Attempt to move the window to workspace in given direction. A stack
+  // at the edge stays put.
   if (has_matching_tiling_direction
     || window_to_move.tiling_siblings().count() == 0)
     && parent.is_workspace()
   {
-    return move_to_workspace_in_direction(
-      &window_to_move.into(),
-      direction,
-      state,
-      config,
-    );
+    return match window_to_move.as_window_container() {
+      Ok(window) => {
+        move_to_workspace_in_direction(&window, direction, state, config)
+      }
+      Err(_) => Ok(()),
+    };
   }
 
   // The window cannot be moved within the parent container, so traverse
@@ -117,7 +150,7 @@ fn move_tiling_window(
     // If there is no suitable ancestor, then change the tiling direction
     // of the workspace.
     None => invert_workspace_tiling_direction(
-      window_to_move,
+      &window_to_move,
       direction,
       state,
       config,
@@ -136,7 +169,7 @@ fn move_tiling_window(
 /// Gets the next sibling `TilingWindow` or `SplitContainer` in the given
 /// direction.
 fn tiling_sibling_in_direction(
-  window: &TilingWindow,
+  window: &TilingContainer,
   direction: &Direction,
 ) -> Option<TilingContainer> {
   match direction {
@@ -150,7 +183,7 @@ fn tiling_sibling_in_direction(
 }
 
 fn move_to_sibling_container(
-  window_to_move: TilingWindow,
+  window_to_move: TilingContainer,
   target_sibling: TilingContainer,
   direction: &Direction,
   state: &mut WmState,
@@ -325,7 +358,7 @@ pub(crate) fn move_to_workspace_in_direction(
 }
 
 fn invert_workspace_tiling_direction(
-  window_to_move: TilingWindow,
+  window_to_move: &TilingContainer,
   direction: &Direction,
   state: &mut WmState,
   config: &UserConfig,
@@ -379,7 +412,7 @@ fn invert_workspace_tiling_direction(
 
   // Resize the window such that the split container and window are each
   // 0.5.
-  resize_tiling_container(&window_to_move.into(), 0.5);
+  resize_tiling_container(window_to_move, 0.5);
 
   state
     .pending_sync
@@ -389,7 +422,7 @@ fn invert_workspace_tiling_direction(
 }
 
 fn insert_into_ancestor(
-  window_to_move: &TilingWindow,
+  window_to_move: &TilingContainer,
   target_ancestor: &DirectionContainer,
   direction: &Direction,
   state: &mut WmState,
@@ -571,4 +604,64 @@ fn snap_to_monitor_edge(
   };
 
   window_pos.translate_to_coordinates(x, y)
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::StackStyle;
+
+  use super::*;
+  use crate::{
+    models::Workspace,
+    test_utils::{mock_user_config, mock_wm_state},
+  };
+
+  /// `--stack` moves the whole stack past its sibling, keeps it put at
+  /// the monitor edge, and leaves a window outside a stack to the window
+  /// mover.
+  #[test]
+  fn stack_moves_as_one_unit() {
+    let mut state = mock_wm_state();
+    let config = mock_user_config();
+
+    let outside = TilingWindow::mock().call();
+    let a = TilingWindow::mock().call();
+    let b = TilingWindow::mock().call();
+    let stack = SplitContainer::mock()
+      .tiling_containers(vec![a.clone().into(), b.into()])
+      .call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![
+        outside.clone().into(),
+        stack.clone().into(),
+      ])
+      .call();
+    workspace.set_tiling_direction(TilingDirection::Horizontal);
+    stack.set_stack_style(Some(StackStyle::Tabbed));
+
+    let order = |workspace: &Workspace| {
+      workspace
+        .tiling_children()
+        .map(|child| child.id())
+        .collect::<Vec<_>>()
+    };
+
+    for _ in 0..2 {
+      let moved =
+        move_stack_in_direction(&a, &Direction::Left, &mut state, &config)
+          .unwrap();
+      assert!(moved);
+      assert_eq!(order(&workspace), vec![stack.id(), outside.id()]);
+      assert_eq!(a.parent().map(|parent| parent.id()), Some(stack.id()));
+    }
+
+    let moved = move_stack_in_direction(
+      &outside,
+      &Direction::Left,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+    assert!(!moved);
+  }
 }

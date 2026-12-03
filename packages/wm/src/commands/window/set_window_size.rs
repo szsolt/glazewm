@@ -86,14 +86,31 @@ fn set_tiling_window_length(
     #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
     let parent_length = if is_width_resize {
       parent.to_rect()?.width()
-        - horizontal_gap * window.tiling_siblings().count() as i32
+        - horizontal_gap
+          * container_to_resize.tiling_siblings().count() as i32
     } else {
       parent.to_rect()?.height()
-        - vertical_gap * window.tiling_siblings().count() as i32
+        - vertical_gap
+          * container_to_resize.tiling_siblings().count() as i32
     };
 
+    // The resized container can be longer than the window (a stack also
+    // holds its title strip), so it keeps that difference.
+    let length = |rect: Rect| {
+      if is_width_resize {
+        rect.width()
+      } else {
+        rect.height()
+      }
+    };
+    let extra_length =
+      length(container_to_resize.to_rect()?) - length(window.to_rect()?);
+
     // Convert the target length to a tiling size.
-    let tiling_size = target_length.to_percentage(parent_length);
+    let tiling_size = LengthValue::from_px(
+      target_length.to_px(parent_length, None) + extra_length,
+    )
+    .to_percentage(parent_length);
 
     // Skip the resize if the window is already at the target size.
     if container_to_resize.tiling_size() - tiling_size != 0. {
