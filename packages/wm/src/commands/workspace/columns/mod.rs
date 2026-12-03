@@ -19,6 +19,7 @@ use wm_common::{
 };
 use wm_platform::{Direction, Point, Rect};
 
+pub(crate) use self::grid::restore_focus_order;
 use self::{
   grid::ColumnGrid,
   spec::{

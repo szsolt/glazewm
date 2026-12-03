@@ -27,6 +27,7 @@ use crate::{
     WindowContainer, Workspace, WorkspaceTarget,
   },
   pending_sync::PendingSync,
+  session::Session,
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
 };
@@ -157,28 +158,87 @@ impl WmState {
       }
     }
 
+    let session = Session::load(config).unwrap_or_else(|err| {
+      warn!("Ignoring saved session: {err:?}");
+      None
+    });
+
     // Manage windows in reverse z-order (bottom to top). This helps to
     // preserve the original stacking order.
-    for native_window in
-      self.dispatcher.visible_windows()?.into_iter().rev()
-    {
-      let nearest_workspace = self
-        .nearest_monitor(&native_window)
-        .and_then(|m| m.displayed_workspace());
+    let native_windows = self
+      .dispatcher
+      .visible_windows()?
+      .into_iter()
+      .rev()
+      .map(|native_window| {
+        let saved_index = session.as_ref().and_then(|session| {
+          let process_name = native_window.process_name().ok()?;
+          session.window_index(native_window.id(), &process_name)
+        });
+        (native_window, saved_index)
+      })
+      .collect::<Vec<_>>();
 
-      if let Some(workspace) = nearest_workspace {
+    // A session where no window is still open is from before a reboot,
+    // and its layouts would only surprise.
+    let session = session
+      .filter(|_| native_windows.iter().any(|(_, index)| index.is_some()));
+
+    if let Some(session) = &session {
+      session.restore_workspaces(self, config);
+    }
+
+    let mut restored_windows = Vec::new();
+
+    for (native_window, saved_index) in native_windows {
+      let saved_workspace =
+        session
+          .as_ref()
+          .zip(saved_index)
+          .and_then(|(session, index)| {
+            self.workspace_by_name(&session.windows[index].workspace)
+          });
+
+      let target_workspace = saved_workspace.or_else(|| {
+        self
+          .nearest_monitor(&native_window)
+          .and_then(|m| m.displayed_workspace())
+      });
+
+      if let Some(workspace) = target_workspace {
         manage_window(
-          native_window,
+          native_window.clone(),
           Some(workspace.into()),
           self,
           config,
         )?;
+
+        if let Some((index, window)) =
+          saved_index.zip(self.window_from_native(&native_window))
+        {
+          restored_windows.push((index, window));
+        }
       }
     }
 
+    if let Some(session) = &session {
+      session.restore_layout(restored_windows, self, config)?;
+    }
+
+    // Prefer the originally focused window, unless the restored session
+    // hid its workspace.
     let container_to_focus = focused_window
-      .and_then(|focused_window| {
-        self.window_from_native(&focused_window).map(Into::into)
+      .and_then(|focused_window| self.window_from_native(&focused_window))
+      .filter(|window| {
+        window
+          .workspace()
+          .is_some_and(|workspace| workspace.is_displayed())
+      })
+      .map(Into::into)
+      .or_else(|| {
+        let workspace = self.monitors().first()?.displayed_workspace()?;
+        let last_focused = workspace.descendant_focus_order().next();
+        last_focused.or(Some(workspace.into()))
       })
       .or_else(|| self.windows().pop().map(Into::into))
       .or_else(|| self.workspaces().pop().map(Into::into))

@@ -24,7 +24,18 @@ use crate::{Color, CornerStyle, Delta, OpacityValue, RectDelta};
 ///
 /// - **Windows**: `isize` (`HWND`)
 /// - **macOS**: `u32` (`CGWindowID`)
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+  Debug,
+  Copy,
+  Clone,
+  PartialEq,
+  Eq,
+  PartialOrd,
+  Ord,
+  Hash,
+  serde::Serialize,
+  serde::Deserialize,
+)]
 pub struct WindowId(
   #[cfg(target_os = "windows")] pub isize,
   #[cfg(target_os = "macos")] pub u32,

@@ -92,6 +92,17 @@ impl SplitContainer {
     self.0.borrow().stack_style
   }
 
+  /// Direction the split goes back to when it stops being a stack, or
+  /// its current direction if it is not a stack.
+  pub fn unstacked_direction(&self) -> TilingDirection {
+    let inner = self.0.borrow();
+
+    inner
+      .pre_stack_direction
+      .clone()
+      .unwrap_or_else(|| inner.tiling_direction.clone())
+  }
+
   /// Whether the split is a stack.
   pub fn is_stack(&self) -> bool {
     self.stack_style().is_some()
