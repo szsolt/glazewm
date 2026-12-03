@@ -362,6 +362,7 @@ general:
 | `assign-columns [<spec>[;<spec>...]] [--center <fraction>[,<fraction>...]] [--bias left\|right]` | Assign a persistent layout to the focused workspace (equivalent to setting `columns` in the config). A list cycles as with `columns`, and the chosen layout is the one assigned. |
 | `assign-dwindle` | Make the focused workspace dwindle until `unassign-columns` or a config reload. Windows already open stay where they are; new ones dwindle. |
 | `unassign-columns` | Clear the layout picked with `assign-columns` or `assign-dwindle`. The windows stay where they are; later window changes follow the workspace's config, then `default_columns`, then `default_layout`. Run `columns` afterwards to apply the default right away. |
+| `cycle-layout [<layout>[;<layout>...]]` | Move the focused workspace to the next layout in the list and re-tile its windows into it. Each entry is a column spec, `dwindle`, `plain` (all windows in one even row), or `default` (also `none`), which clears the picked layout like `unassign-columns`. E.g. `cycle-layout */s,C:70%,*/s;default;dwindle`. With no list it cycles `default`, `dwindle` and `plain`, leaving out whichever is already the workspace's default. Dwindle and plain remove every split and stack; dwindle rebuilds the spiral with the focused window first. |
 | `center` | Swap the focused window into the center column. Running it again swaps the previous center back. |
 | `rotate [--ccw]` | Rotate windows through the columns by one slot, preserving the layout shape. `--ccw` rotates counter-clockwise. |
 

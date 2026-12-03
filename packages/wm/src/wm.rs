@@ -32,8 +32,8 @@ use crate::{
     },
     workspace::{
       apply_center, apply_layout, apply_rotate, assign_columns,
-      assign_dwindle, effective_columns, focus_workspace, is_dwindle,
-      move_stacked_column, move_window_in_columns,
+      assign_dwindle, cycle_layout, effective_columns, focus_workspace,
+      is_dwindle, move_stacked_column, move_window_in_columns,
       move_workspace_in_direction, next_columns_layout,
       reapply_assigned_columns, unassign_columns, update_workspace_config,
       CenterChoice,
@@ -419,6 +419,12 @@ impl WindowManager {
 
         assign_dwindle(&workspace);
         Ok(())
+      }
+      InvokeCommand::CycleLayout { layouts } => {
+        let workspace =
+          subject_container.workspace().context("No workspace.")?;
+
+        cycle_layout(&workspace, layouts.as_deref(), state, config)
       }
       InvokeCommand::StackStyle { style, cycle } => {
         match subject_container.as_tiling_window() {
