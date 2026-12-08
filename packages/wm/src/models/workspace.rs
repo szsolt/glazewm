@@ -327,10 +327,7 @@ impl std::fmt::Display for Workspace {
 mod tests {
   use wm_common::{ContainerDto, DefaultLayout, WorkspaceLayout};
 
-  use crate::{
-    models::{Monitor, Workspace},
-    traits::CommonGetters,
-  };
+  use crate::models::{Monitor, Workspace};
 
   #[test]
   fn layout_prefers_runtime_pick_over_defaults() {
