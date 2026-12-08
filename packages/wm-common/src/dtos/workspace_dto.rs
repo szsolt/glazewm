@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::ContainerDto;
-use crate::TilingDirection;
+use crate::{TilingDirection, WorkspaceLayout};
 
 /// User-friendly representation of a workspace.
 ///
@@ -23,4 +23,8 @@ pub struct WorkspaceDto {
   pub x: i32,
   pub y: i32,
   pub tiling_direction: TilingDirection,
+  /// Layout the workspace currently uses, or `None` when it can't be
+  /// resolved (e.g. the workspace has no monitor).
+  #[serde(default)]
+  pub layout: Option<WorkspaceLayout>,
 }

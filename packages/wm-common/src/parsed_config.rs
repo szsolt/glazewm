@@ -1029,4 +1029,25 @@ mod tests {
       _ => None,
     }
   }
+
+  #[test]
+  fn workspace_layout_round_trips_through_ipc_form() {
+    let WorkspaceLayout::Columns(columns) =
+      parse(r#""*,C,*""#).rules[0].layout.clone()
+    else {
+      panic!("expected columns");
+    };
+
+    for layout in [
+      WorkspaceLayout::Columns(columns),
+      WorkspaceLayout::Dwindle,
+      WorkspaceLayout::Plain,
+    ] {
+      // JSON is valid YAML, so `serde_yaml` reads back the IPC form.
+      let json = serde_yaml::to_string(&layout).expect("serializes");
+      let parsed: WorkspaceLayout =
+        serde_yaml::from_str(&json).expect("deserializes");
+      assert_eq!(parsed, layout);
+    }
+  }
 }

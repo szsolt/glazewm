@@ -6,8 +6,8 @@
 use bon::bon;
 use tokio::sync::mpsc;
 use wm_common::{
-  FloatingStateConfig, GapsConfig, ParsedConfig, TilingDirection,
-  WindowState, WorkspaceConfig,
+  DefaultLayout, FloatingStateConfig, GapsConfig, ParsedConfig,
+  TilingDirection, WindowState, WorkspaceConfig,
 };
 use wm_platform::{Dispatcher, Display, NativeWindow, Rect, RectDelta};
 
@@ -266,7 +266,13 @@ impl Workspace {
       layout: None,
     };
 
-    let workspace = Self::new(config, gaps_config, tiling_direction);
+    let workspace = Self::new(
+      config,
+      gaps_config,
+      None,
+      DefaultLayout::default(),
+      tiling_direction,
+    );
 
     for child in tiling_containers {
       attach_container(&child.into(), &workspace.clone().into(), None)

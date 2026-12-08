@@ -157,7 +157,8 @@ fn update_workspace_configs(
   Ok(())
 }
 
-/// Updates outer gap of workspaces and inner gaps of tiling containers.
+/// Updates outer gap and layout defaults of workspaces, and inner gaps of
+/// tiling containers.
 fn update_container_gaps(state: &mut WmState, config: &UserConfig) {
   let tiling_containers = state
     .root_container
@@ -170,6 +171,10 @@ fn update_container_gaps(state: &mut WmState, config: &UserConfig) {
 
   for workspace in state.workspaces() {
     workspace.set_gaps_config(config.value.gaps.clone());
+    workspace.set_layout_defaults(
+      config.value.general.default_columns.clone(),
+      config.value.general.default_layout,
+    );
   }
 }
 

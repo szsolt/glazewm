@@ -60,6 +60,8 @@ pub fn activate_workspace(
   let workspace = Workspace::new(
     workspace_config.clone(),
     config.value.gaps.clone(),
+    config.value.general.default_columns.clone(),
+    config.value.general.default_layout,
     tiling_direction,
   );
 

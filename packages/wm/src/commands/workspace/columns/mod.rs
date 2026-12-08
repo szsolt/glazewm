@@ -13,9 +13,8 @@ mod spec;
 use anyhow::Context;
 use uuid::Uuid;
 use wm_common::{
-  ColumnBias, ColumnLayout, DefaultLayout, FocusAfterClose,
-  InvokeColumnsCommand, NamedLayout, StackStyle, VecDequeExt,
-  WorkspaceLayout,
+  ColumnBias, ColumnLayout, FocusAfterClose, InvokeColumnsCommand,
+  StackStyle, VecDequeExt, WorkspaceLayout,
 };
 use wm_platform::{Direction, Point, Rect};
 
@@ -301,31 +300,10 @@ pub fn configured_layout(
   workspace: &Workspace,
   config: &UserConfig,
 ) -> anyhow::Result<WorkspaceLayout> {
-  let workspace_config = workspace.config();
-  if let Some(columns) = workspace_config.columns {
-    return Ok(WorkspaceLayout::Columns(columns));
-  }
-
-  if let Some(NamedLayout::Dwindle) = workspace_config.layout {
-    return Ok(WorkspaceLayout::Dwindle);
-  }
-
-  if let Some(default_columns) = &config.value.general.default_columns {
-    let monitor_rect =
-      workspace.monitor().context("No monitor.")?.to_rect()?;
-    #[allow(clippy::cast_precision_loss)]
-    let aspect_ratio =
-      monitor_rect.width() as f32 / monitor_rect.height() as f32;
-
-    if let Some(layout) = default_columns.layout_for(aspect_ratio) {
-      return Ok(layout);
-    }
-  }
-
-  Ok(match config.value.general.default_layout {
-    DefaultLayout::Columns => WorkspaceLayout::Plain,
-    DefaultLayout::Dwindle => WorkspaceLayout::Dwindle,
-  })
+  workspace.configured_layout(
+    config.value.general.default_columns.as_ref(),
+    config.value.general.default_layout,
+  )
 }
 
 /// Whether the workspace currently uses the dwindle layout (see

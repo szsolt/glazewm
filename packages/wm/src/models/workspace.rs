@@ -7,8 +7,8 @@ use std::{
 use anyhow::Context;
 use uuid::Uuid;
 use wm_common::{
-  ContainerDto, GapsConfig, TilingDirection, WorkspaceConfig,
-  WorkspaceDto, WorkspaceLayout,
+  ContainerDto, DefaultColumns, DefaultLayout, GapsConfig, NamedLayout,
+  TilingDirection, WorkspaceConfig, WorkspaceDto, WorkspaceLayout,
 };
 use wm_platform::{Rect, RectDelta};
 
@@ -32,6 +32,10 @@ struct WorkspaceInner {
   child_focus_order: VecDeque<Uuid>,
   config: WorkspaceConfig,
   gaps_config: GapsConfig,
+  /// Copy of `general.default_columns`, kept in sync on config reload.
+  default_columns: Option<DefaultColumns>,
+  /// Copy of `general.default_layout`, kept in sync on config reload.
+  default_layout: DefaultLayout,
   tiling_direction: TilingDirection,
   /// Window in the `C` column of the workspace's columns layout, if any.
   center_window_id: Option<Uuid>,
@@ -48,6 +52,8 @@ impl Workspace {
   pub fn new(
     config: WorkspaceConfig,
     gaps_config: GapsConfig,
+    default_columns: Option<DefaultColumns>,
+    default_layout: DefaultLayout,
     tiling_direction: TilingDirection,
   ) -> Self {
     let workspace = WorkspaceInner {
@@ -57,6 +63,8 @@ impl Workspace {
       child_focus_order: VecDeque::new(),
       config,
       gaps_config,
+      default_columns,
+      default_layout,
       tiling_direction,
       center_window_id: None,
       last_centered_out: None,
@@ -111,6 +119,71 @@ impl Workspace {
   /// Sets or clears the layout picked at runtime.
   pub fn set_assigned_layout(&self, layout: Option<WorkspaceLayout>) {
     self.0.borrow_mut().assigned_layout = layout;
+  }
+
+  /// Updates the copies of `general.default_columns` and
+  /// `general.default_layout` used by [`Workspace::layout`].
+  pub fn set_layout_defaults(
+    &self,
+    default_columns: Option<DefaultColumns>,
+    default_layout: DefaultLayout,
+  ) {
+    let mut inner = self.0.borrow_mut();
+    inner.default_columns = default_columns;
+    inner.default_layout = default_layout;
+  }
+
+  /// Layout the workspace currently uses: the one picked at runtime,
+  /// otherwise [`Workspace::configured_layout`] with the stored general
+  /// defaults.
+  pub fn layout(&self) -> anyhow::Result<WorkspaceLayout> {
+    if let Some(layout) = self.assigned_layout() {
+      return Ok(layout);
+    }
+
+    let (default_columns, default_layout) = {
+      let inner = self.0.borrow();
+      (inner.default_columns.clone(), inner.default_layout)
+    };
+
+    self.configured_layout(default_columns.as_ref(), default_layout)
+  }
+
+  /// Layout the workspace falls back to when none is picked at runtime.
+  ///
+  /// In order: the workspace's own `columns` or `layout` config, the first
+  /// `default_columns` rule matching the monitor's aspect ratio, then
+  /// `default_layout` (where `columns` means plain tiling).
+  pub fn configured_layout(
+    &self,
+    default_columns: Option<&DefaultColumns>,
+    default_layout: DefaultLayout,
+  ) -> anyhow::Result<WorkspaceLayout> {
+    let workspace_config = self.config();
+    if let Some(columns) = workspace_config.columns {
+      return Ok(WorkspaceLayout::Columns(columns));
+    }
+
+    if let Some(NamedLayout::Dwindle) = workspace_config.layout {
+      return Ok(WorkspaceLayout::Dwindle);
+    }
+
+    if let Some(default_columns) = default_columns {
+      let monitor_rect =
+        self.monitor().context("No monitor.")?.to_rect()?;
+      #[allow(clippy::cast_precision_loss)]
+      let aspect_ratio =
+        monitor_rect.width() as f32 / monitor_rect.height() as f32;
+
+      if let Some(layout) = default_columns.layout_for(aspect_ratio) {
+        return Ok(layout);
+      }
+    }
+
+    Ok(match default_layout {
+      DefaultLayout::Columns => WorkspaceLayout::Plain,
+      DefaultLayout::Dwindle => WorkspaceLayout::Dwindle,
+    })
   }
 
   /// Whether the workspace is currently displayed by the parent monitor.
@@ -223,6 +296,8 @@ impl Workspace {
       x: rect.x(),
       y: rect.y(),
       tiling_direction: self.tiling_direction(),
+      // A workspace without a monitor has no layout to report.
+      layout: self.layout().ok(),
     }))
   }
 }
@@ -245,5 +320,40 @@ impl std::fmt::Display for Workspace {
       self.config().name,
       self.tiling_direction(),
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::{ContainerDto, DefaultLayout, WorkspaceLayout};
+
+  use crate::{
+    models::{Monitor, Workspace},
+    traits::CommonGetters,
+  };
+
+  #[test]
+  fn layout_prefers_runtime_pick_over_defaults() {
+    let workspace = Workspace::mock().call();
+    assert_eq!(workspace.layout().ok(), Some(WorkspaceLayout::Plain));
+
+    workspace.set_layout_defaults(None, DefaultLayout::Dwindle);
+    assert_eq!(workspace.layout().ok(), Some(WorkspaceLayout::Dwindle));
+
+    workspace.set_assigned_layout(Some(WorkspaceLayout::Plain));
+    assert_eq!(workspace.layout().ok(), Some(WorkspaceLayout::Plain));
+  }
+
+  #[test]
+  fn dto_reports_layout() {
+    let workspace = Workspace::mock().call();
+    workspace.set_assigned_layout(Some(WorkspaceLayout::Dwindle));
+    let _monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+
+    let Ok(ContainerDto::Workspace(dto)) = workspace.to_dto() else {
+      panic!("expected a workspace DTO");
+    };
+    assert_eq!(dto.layout, Some(WorkspaceLayout::Dwindle));
   }
 }

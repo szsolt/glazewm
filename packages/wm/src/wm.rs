@@ -48,7 +48,7 @@ use crate::{
     handle_window_title_changed,
   },
   ipc_server::IpcServer,
-  models::{Container, WindowContainer, WorkspaceTarget},
+  models::{Container, WindowContainer, Workspace, WorkspaceTarget},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -360,8 +360,10 @@ impl WindowManager {
         // `columns` leaves a dwindle workspace alone.
         if args.is_unset() && is_dwindle(&workspace, config)? {
           tracing::debug!("Skipping `columns` on a dwindle workspace.");
-          Ok(())
-        } else if args.is_unset()
+          return Ok(());
+        }
+
+        if args.is_unset()
           && effective_columns(&workspace, config)?.is_some()
         {
           reapply_assigned_columns(
@@ -369,8 +371,7 @@ impl WindowManager {
             CenterChoice::Keep,
             state,
             config,
-          )
-          .map(|_| ())
+          )?;
         } else {
           let layout = next_columns_layout(
             &workspace,
@@ -384,8 +385,10 @@ impl WindowManager {
             CenterChoice::Focused,
             state,
             config,
-          )
+          )?;
         }
+
+        emit_workspace_updated(&workspace, state)
       }
       InvokeCommand::AssignColumns(args) => {
         let workspace =
@@ -404,38 +407,43 @@ impl WindowManager {
           &layout.bias,
           state,
           config,
-        )
+        )?;
+        emit_workspace_updated(&workspace, state)
       }
       InvokeCommand::UnassignColumns => {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
 
         unassign_columns(&workspace);
-        Ok(())
+        emit_workspace_updated(&workspace, state)
       }
       InvokeCommand::AssignDwindle => {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
 
         assign_dwindle(&workspace);
-        Ok(())
+        emit_workspace_updated(&workspace, state)
       }
       InvokeCommand::CycleLayout { layouts } => {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
 
-        cycle_layout(&workspace, layouts.as_deref(), state, config)
+        cycle_layout(&workspace, layouts.as_deref(), state, config)?;
+        emit_workspace_updated(&workspace, state)
       }
       InvokeCommand::StackStyle { style, cycle } => {
-        match subject_container.as_tiling_window() {
-          Some(window) => set_stack_style(
-            window,
-            StackStyleChange::from_args(*style, *cycle),
-            state,
-            config,
-          ),
-          None => Ok(()),
-        }
+        let Some(window) = subject_container.as_tiling_window() else {
+          return Ok(());
+        };
+        let workspace = window.workspace().context("No workspace.")?;
+
+        set_stack_style(
+          window,
+          StackStyleChange::from_args(*style, *cycle),
+          state,
+          config,
+        )?;
+        emit_workspace_updated(&workspace, state)
       }
       InvokeCommand::Rotate(args) => {
         let workspace =
@@ -958,4 +966,17 @@ impl WindowManager {
       }
     }
   }
+}
+
+/// Emits `WorkspaceUpdated` so IPC clients (e.g. Zebar) pick up a change
+/// to the workspace's layout or stacks.
+fn emit_workspace_updated(
+  workspace: &Workspace,
+  state: &mut WmState,
+) -> anyhow::Result<()> {
+  state.emit_event(WmEvent::WorkspaceUpdated {
+    updated_workspace: workspace.to_dto()?,
+  });
+
+  Ok(())
 }
