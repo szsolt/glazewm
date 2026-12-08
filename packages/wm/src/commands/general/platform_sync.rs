@@ -600,6 +600,19 @@ fn reposition_window(
         SWP_NOCOPYBITS, SWP_NOSENDCHANGING, WS_MAXIMIZEBOX,
       };
 
+      // Keep the invisible shadow border off neighbouring monitors.
+      // Windows maps each corner of a rect for a window that isn't
+      // per-monitor DPI aware using the scale of the monitor that corner
+      // lands on, so a corner on a monitor with another scale moves.
+      let rect = match window.monitor() {
+        Some(monitor) => clamp_shadow_to_monitor(
+          &rect,
+          &window.to_rect()?.apply_delta(&window.border_delta(), None),
+          &monitor.native_properties().bounds,
+        ),
+        None => rect,
+      };
+
       // Restore window if it's minimized/maximized and shouldn't be. This
       // is needed to be able to move and resize it.
       let should_restore = match &window.state() {
@@ -697,6 +710,42 @@ fn needs_dpi_scale_correction(window: &WindowContainer) -> bool {
     matches!((window_dpi, monitor_dpi), (Some(w), Some(m)) if w != m);
 
   has_dpi_mismatch || window.has_pending_dpi_adjustment()
+}
+
+/// Pulls each edge of a window's outer rect (frame plus invisible
+/// shadow) back inside the monitor's bounds, if only the shadow sticks
+/// out on that edge.
+///
+/// Edges whose visible frame already lies off the monitor (e.g. a
+/// floating window spanning two monitors) are left untouched.
+#[cfg(any(target_os = "windows", test))]
+fn clamp_shadow_to_monitor(
+  outer: &Rect,
+  frame: &Rect,
+  monitor: &Rect,
+) -> Rect {
+  let left = if frame.left >= monitor.left {
+    outer.left.max(monitor.left)
+  } else {
+    outer.left
+  };
+  let top = if frame.top >= monitor.top {
+    outer.top.max(monitor.top)
+  } else {
+    outer.top
+  };
+  let right = if frame.right <= monitor.right {
+    outer.right.min(monitor.right)
+  } else {
+    outer.right
+  };
+  let bottom = if frame.bottom <= monitor.bottom {
+    outer.bottom.min(monitor.bottom)
+  } else {
+    outer.bottom
+  };
+
+  Rect::from_ltrb(left, top, right, bottom)
 }
 
 fn jump_cursor(
@@ -877,9 +926,9 @@ mod tests {
   use std::collections::HashSet;
 
   use wm_common::StackStyle;
-  use wm_platform::StackBarLayout;
+  use wm_platform::{Rect, StackBarLayout};
 
-  use super::{stack_bar_target, tab_title};
+  use super::{clamp_shadow_to_monitor, stack_bar_target, tab_title};
   use crate::{
     commands::container::set_focused_descendant,
     models::{Monitor, SplitContainer, TilingWindow, Workspace},
@@ -974,5 +1023,23 @@ mod tests {
 
     assert_eq!(tab_title(&a.into()), "a");
     assert_eq!(tab_title(&inner.into()), "b (+1)");
+  }
+
+  #[test]
+  fn clamp_shadow_to_monitor_trims_only_shadow_overhang() {
+    let monitor = Rect::from_ltrb(0, 0, 5120, 1440);
+
+    // Left tile with a 4px gap and a 7px shadow pokes 3px off the left.
+    let frame = Rect::from_ltrb(4, 92, 1152, 1388);
+    let outer = Rect::from_ltrb(-3, 92, 1159, 1395);
+    assert_eq!(
+      clamp_shadow_to_monitor(&outer, &frame, &monitor),
+      Rect::from_ltrb(0, 92, 1159, 1395)
+    );
+
+    // A frame already off the monitor (spanning two) is left as is.
+    let frame = Rect::from_ltrb(-500, 92, 500, 1388);
+    let outer = Rect::from_ltrb(-507, 92, 507, 1395);
+    assert_eq!(clamp_shadow_to_monitor(&outer, &frame, &monitor), outer);
   }
 }
