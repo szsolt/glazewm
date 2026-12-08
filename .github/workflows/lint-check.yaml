@@ -10,15 +10,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # MacOS (Apple Silicon)
-          - platform: macos-latest
-            target: aarch64-apple-darwin
-          # Windows (x64)
-          - platform: windows-latest
-            target: x86_64-pc-windows-msvc
+        # Forks only ship Windows builds, so they skip the macOS lint.
+        target: ${{ fromJSON(github.repository == 'glzr-io/glazewm' && '["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]' || '["x86_64-pc-windows-msvc"]') }}
 
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ endsWith(matrix.target, 'apple-darwin') && 'macos-latest' || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v4
 
